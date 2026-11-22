@@ -31,7 +31,7 @@ except ImportError:
 from ote_strategy import (run_strategy, _atr, _fractal_swings, find_fvgs,
                           find_order_blocks, find_liquidity_sweeps,
                           htf_bias, in_killzone, ote_zones, price_in_ote, Trade,
-                          ltf_structure_agrees, build_levels, strong_confirmation)
+                          build_levels, strong_confirmation, sr_chart_data)
 from deriv_data import DERIV_SYMBOLS, fetch_deriv
 
 STATE_FILE = "scanner_state.json"
@@ -135,13 +135,19 @@ def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
     c = df_ltf["close"].values
     if not in_killzone(ts):
         return None
-    direction = {"bullish": "long", "bearish": "short"}.get(bias)
-    if not direction:
-        return None
-    # Multi-timeframe agreement: LTF structure must trend the same way as bias,
-    # so we don't send "clash" signals that fight the immediate chart.
-    if not ltf_structure_agrees(swing_highs, swing_lows, i, direction):
-        return None
+    # Direction is decided by the last retest of a support/resistance level:
+    # a retest of support -> BUY (long); a retest of resistance -> SELL (short).
+    # This intentionally overrides the higher-timeframe bias.
+    _, _sr_levels, _sr_tol, retest = sr_chart_data(df_ltf)
+    if retest:
+        direction = "long" if retest["kind"] == "support" else "short"
+        retest_kind = retest["kind"]
+    else:
+        # No level was retested in the window -> fall back to the HTF bias.
+        direction = {"bullish": "long", "bearish": "short"}.get(bias)
+        retest_kind = None
+        if not direction:
+            return None
 
     if direction == "long":
         rl = [s for s in swing_lows if s.index < i]
@@ -212,6 +218,9 @@ def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
         "ote_top": round(max(zones[0], zones[2]), 5),
         "ote_bottom": round(min(zones[0], zones[2]), 5),
         "confluence": confluence,
+        # Which level was last retested before entry — this set the direction.
+        "retest_kind": retest_kind,
+        "retest_price": round(retest["price"], 5) if retest else None,
         "detected_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -348,7 +357,7 @@ def send_telegram_sr_photo(signal, df_ltf, token, chat):
     the signal. Sent only for 15m signals."""
     try:
         import tempfile, os as _os
-        from chart import render_sr_chart, sr_chart_data
+        from chart import render_sr_chart
         path = _os.path.join(
             tempfile.gettempdir(),
             f"sr_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")

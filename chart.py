@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 import pandas as pd
 
-from ote_strategy import _atr, _fractal_swings
+from ote_strategy import sr_chart_data, SR_MIN_BARS
 
 
 BG = "#131722"       # TradingView dark background
@@ -144,74 +144,6 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
 # --------------------------------------------------------------------------- #
 RES_C = "#ef5350"     # resistance = red
 SUP_C = "#26a69a"     # support = green
-SR_MIN_BARS = 150     # always show at least this many candles
-SR_CLUSTER_ATR = 0.6  # cluster swing points within this many ATR into one level
-SR_MAX_LEVELS = 6     # strongest levels to plot (kept readable)
-
-
-def _cluster_levels(prices, tol):
-    """Group sorted prices that sit within `tol` of each other into one level."""
-    if not prices:
-        return []
-    prices = sorted(prices)
-    clusters = [[prices[0]]]
-    for p in prices[1:]:
-        if p - clusters[-1][-1] <= tol:
-            clusters[-1].append(p)
-        else:
-            clusters.append([p])
-    return [(sum(c) / len(c), len(c)) for c in clusters]
-
-
-def detect_sr_levels(df: pd.DataFrame, current_price: float, lookback: int = 3,
-                     cluster_atr: float = SR_CLUSTER_ATR,
-                     max_levels: int = SR_MAX_LEVELS):
-    """Find support / resistance levels from fractal swings.
-
-    Swing points that cluster together within `cluster_atr * ATR` become one
-    level; `touches` counts how many swings formed it (a proxy for strength).
-    A level above the current price is resistance (red); below is support (green).
-    Returns (levels, tol) where tol is the cluster/touch tolerance in price.
-    """
-    swing_highs, swing_lows = _fractal_swings(df, lookback=lookback)
-    atr_val = float(_atr(df, 14)[-1])
-    if not atr_val or atr_val <= 0:
-        atr_val = (float(df["high"].max()) - float(df["low"].min())) * 0.01 or 1.0
-    tol = cluster_atr * atr_val
-
-    points = [s.price for s in swing_highs] + [s.price for s in swing_lows]
-    clustered = _cluster_levels(points, tol)
-    levels = [{"price": round(price, 5),
-               "kind": "resistance" if price > current_price else "support",
-               "touches": count}
-              for price, count in clustered]
-    # Strongest (most touches) first, then closest to price, to stay uncluttered.
-    levels.sort(key=lambda l: (-l["touches"], abs(l["price"] - current_price)))
-    return levels[:max_levels], tol
-
-
-def _last_retest(df: pd.DataFrame, levels, signal_idx: int, tol: float):
-    """Most recent bar before the signal whose range touched a level.
-    Returns {"index", "price", "kind"} or None."""
-    h = df["high"].values
-    l = df["low"].values
-    for j in range(signal_idx - 1, -1, -1):
-        for lv in levels:
-            if (l[j] - tol) <= lv["price"] <= (h[j] + tol):
-                return {"index": j, "price": lv["price"], "kind": lv["kind"]}
-    return None
-
-
-def sr_chart_data(df: pd.DataFrame, min_bars: int = SR_MIN_BARS):
-    """Prepare the shared window + levels for the S/R chart and its caption so
-    both describe exactly the same candles. Returns (window_df, levels, tol,
-    retest)."""
-    bars = max(min_bars, SR_MIN_BARS)
-    d = df.iloc[-bars:].copy() if len(df) > bars else df.copy()
-    current_price = float(d["close"].iloc[-1])
-    levels, tol = detect_sr_levels(d, current_price)
-    retest = _last_retest(d, levels, len(d) - 1, tol)
-    return d, levels, tol, retest
 
 
 def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
