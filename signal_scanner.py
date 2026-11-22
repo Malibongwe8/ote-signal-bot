@@ -306,32 +306,64 @@ def send_telegram_text(token, chat, text):
         print(f"  (telegram reply failed: {e})", file=sys.stderr)
 
 
+def _post_photo(path, caption, token, chat):
+    """Upload `path` to Telegram as a photo with `caption`."""
+    import urllib.request, uuid
+    boundary = uuid.uuid4().hex
+    with open(path, "rb") as f:
+        img = f.read()
+    parts = []
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat}\r\n".encode())
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode())
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"chart.png\"\r\nContent-Type: image/png\r\n\r\n".encode())
+    parts.append(img)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    urllib.request.urlopen(req, timeout=25)
+
+
 def send_telegram_photo(signal, df_ltf, token, chat):
-    """Render a TradingView-style chart and send it with the signal as caption."""
+    """Render a TradingView-style chart and send it with the signal as caption.
+    For 15m signals, a secondary support/resistance chart is sent afterwards."""
     try:
         import tempfile, os as _os
         from chart import render_chart
         path = _os.path.join(tempfile.gettempdir(),
                              f"sig_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")
         render_chart(df_ltf, signal, path)
-        import urllib.request, uuid
-        boundary = uuid.uuid4().hex
-        caption = _format(signal)
-        with open(path, "rb") as f:
-            img = f.read()
-        parts = []
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat}\r\n".encode())
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode())
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"chart.png\"\r\nContent-Type: image/png\r\n\r\n".encode())
-        parts.append(img)
-        parts.append(f"\r\n--{boundary}--\r\n".encode())
-        body = b"".join(parts)
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendPhoto", data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        urllib.request.urlopen(req, timeout=25)
+        _post_photo(path, _format(signal), token, chat)
+        # Secondary image: support/resistance map — 15m timeframe only.
+        if str(signal.get("timeframe")) == "15m":
+            send_telegram_sr_photo(signal, df_ltf, token, chat)
     except Exception as e:
         print(f"  (telegram photo failed: {e})", file=sys.stderr)
+
+
+def send_telegram_sr_photo(signal, df_ltf, token, chat):
+    """Secondary image: candlesticks with resistance (red) / support (green)
+    levels highlighted over at least 150 candles, plus the last retest before
+    the signal. Sent only for 15m signals."""
+    try:
+        import tempfile, os as _os
+        from chart import render_sr_chart, sr_chart_data
+        path = _os.path.join(
+            tempfile.gettempdir(),
+            f"sr_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")
+        render_sr_chart(df_ltf, signal, path)
+        # Caption mirrors what is annotated on the chart (same 150-bar window).
+        _d, _levels, _tol, retest = sr_chart_data(df_ltf)
+        retest_txt = (f"\nLast retest before signal: {retest['kind'].upper()} "
+                      f"@ {retest['price']:.5g}" if retest else
+                      "\nLast retest before signal: none found")
+        caption = (f"S/R MAP [{signal.get('timeframe')}] {signal.get('symbol')} "
+                   f"{signal.get('direction','').upper()}"
+                   f"\nGreen = support | Red = resistance{retest_txt}")
+        _post_photo(path, caption, token, chat)
+    except Exception as e:
+        print(f"  (telegram S/R photo failed: {e})", file=sys.stderr)
 
 
 def emit(signal: dict, webhook, tg_token, tg_chat, df_ltf=None):
