@@ -1,7 +1,7 @@
 """
 Multi-timeframe live signal scanner for the OTE + SMC strategy.
 ================================================================
-Scans 1m, 5m, 15m, 30m and 1h timeframes, runs the OTE+SMC strategy on each,
+Scans 5m, 15m, 30m and 1h timeframes, runs the OTE+SMC strategy on each,
 and emits ENTRY / EXIT signals. It NEVER stops after wins.
 
 Delivery:
@@ -116,6 +116,25 @@ def fetch_recent(symbol: str, ltf: str, htf: str, period: str):
     df_ltf = df_ltf.dropna()
     df_htf = df_htf.dropna()
     return df_ltf, df_htf
+
+
+# The support/resistance map is always built on at least 15m candles: a 5m
+# signal's map is drawn from 15m data; every other timeframe uses its own.
+SR_SOURCE_TF = {"5m": "15m"}
+
+
+def sr_source_tf(tf: str) -> str:
+    return SR_SOURCE_TF.get(tf, tf)
+
+
+def fetch_sr_source(symbol: str, tf: str, df_ltf):
+    """Return the dataframe the S/R map is built from (>= 15m candles)."""
+    src = sr_source_tf(tf)
+    if src == tf:
+        return df_ltf
+    htf, period = TF_CONFIG[src]
+    df, _ = fetch_recent(symbol, src, htf, period)
+    return df
 
 
 def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
@@ -340,7 +359,8 @@ def _post_photo(path, caption, token, chat):
 
 def send_telegram_photo(signal, df_ltf, token, chat):
     """Render a TradingView-style chart and send it with the signal as caption.
-    For 15m signals, a secondary support/resistance chart is sent afterwards."""
+    A secondary support/resistance chart is sent afterwards for every scanned
+    timeframe; that map is always built on at least 15m candles."""
     try:
         import tempfile, os as _os
         from chart import render_chart
@@ -348,31 +368,43 @@ def send_telegram_photo(signal, df_ltf, token, chat):
                              f"sig_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")
         render_chart(df_ltf, signal, path)
         _post_photo(path, _format(signal), token, chat)
-        # Secondary image: support/resistance map — 15m timeframe only.
-        if str(signal.get("timeframe")) == "15m":
-            send_telegram_sr_photo(signal, df_ltf, token, chat)
+        # Secondary image: support/resistance map (built on >=15m candles).
+        tf = str(signal.get("timeframe"))
+        try:
+            df_sr = (df_ltf if sr_source_tf(tf) == tf
+                     else fetch_sr_source(signal.get("symbol"), tf, df_ltf))
+        except Exception as e:
+            print(f"  (S/R source fetch failed: {e})", file=sys.stderr)
+            df_sr = df_ltf
+        send_telegram_sr_photo(signal, df_sr, token, chat)
     except Exception as e:
         print(f"  (telegram photo failed: {e})", file=sys.stderr)
 
 
-def send_telegram_sr_photo(signal, df_ltf, token, chat):
+def send_telegram_sr_photo(signal, df_sr, token, chat):
     """Secondary image: candlesticks with resistance (red) / support (green)
-    levels highlighted over at least 150 candles, plus the last retest before
-    the signal. Sent only for 15m signals."""
+    levels highlighted over at least 150 candles, the last retest before the
+    signal, and the trade plan (Entry/SL/TP1/TP2). The candles come from at
+    least 15m data (a 5m signal's map is drawn from 15m candles)."""
     try:
         import tempfile, os as _os
         from chart import render_sr_chart
+        tf = str(signal.get("timeframe", ""))
+        src = sr_source_tf(tf)
         path = _os.path.join(
             tempfile.gettempdir(),
-            f"sr_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")
-        render_sr_chart(df_ltf, signal, path)
+            f"sr_{signal.get('symbol','x')}_{tf}.png")
+        render_sr_chart(df_sr, signal, path, src_tf=src)
         # Caption mirrors what is annotated on the chart (same 150-bar window).
-        _d, _levels, _tol, retest = sr_chart_data(df_ltf)
+        _d, _levels, _tol, retest = sr_chart_data(df_sr)
         retest_txt = (f"\nLast retest before signal: {retest['kind'].upper()} "
                       f"@ {retest['price']:.5g}" if retest else
                       "\nLast retest before signal: none found")
-        caption = (f"S/R MAP [{signal.get('timeframe')}] {signal.get('symbol')} "
+        tag = f"S/R MAP [{src}]" + (f" (for {tf} signal)" if src != tf else "")
+        caption = (f"{tag} {signal.get('symbol')} "
                    f"{signal.get('direction','').upper()}"
+                   f"\nEntry {signal.get('entry')} | SL {signal.get('stop')}"
+                   f"\nTP1 {signal.get('tp1')} | TP2 {signal.get('target')}"
                    f"\nGreen = support | Red = resistance{retest_txt}")
         _post_photo(path, caption, token, chat)
     except Exception as e:
@@ -726,7 +758,9 @@ def run_test(tg_token, tg_chat, webhook):
     the real delivery path so the user sees exactly how a signal will look."""
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
     df_ltf, sig = None, None
-    for symbol, tf in [("GBPUSD=X", "15m"), ("BTC-USD", "15m"), ("EURUSD=X", "1h")]:
+    for symbol, tf in [("GBPUSD=X", "5m"), ("EURUSD=X", "5m"),
+                       ("BTC-USD", "15m"), ("GBPUSD=X", "30m"),
+                       ("EURUSD=X", "1h")]:
         try:
             htf, period = TF_CONFIG[tf]
             d, _ = fetch_recent(symbol, tf, htf, period)
@@ -784,7 +818,7 @@ def _dispatch_successor():
 def main():
     ap = argparse.ArgumentParser(description="Multi-TF OTE+SMC signal scanner")
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
-    ap.add_argument("--timeframes", default="1m,5m,15m,30m,1h")
+    ap.add_argument("--timeframes", default="5m,15m,30m,1h")
     ap.add_argument("--rr", type=float, default=2.0)
     ap.add_argument("--min-confluence", type=int, default=2)
     ap.add_argument("--strict", action="store_true",

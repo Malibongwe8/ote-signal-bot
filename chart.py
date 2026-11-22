@@ -140,17 +140,19 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
 
 
 # --------------------------------------------------------------------------- #
-# Secondary chart: Support / Resistance map (15m only)
+# Secondary chart: Support / Resistance map
+# (`df` is already the S/R source timeframe supplied by the caller.)
 # --------------------------------------------------------------------------- #
 RES_C = "#ef5350"     # resistance = red
 SUP_C = "#26a69a"     # support = green
 
 
 def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
-                    min_bars: int = SR_MIN_BARS):
+                    min_bars: int = SR_MIN_BARS, src_tf: str = None):
     """Secondary chart: candlesticks with support (green) / resistance (red)
-    levels highlighted, showing at least `min_bars` candles, and the last retest
-    of a level *before* the signal annotated on the chart."""
+    levels highlighted, showing at least `min_bars` candles, the last retest of
+    a level *before* the signal annotated, and the trade plan (Entry/SL/TP1/TP2).
+    `src_tf` is the timeframe the candles come from (at least 15m)."""
     d, levels, tol, retest = sr_chart_data(df, min_bars)
     n = len(d)
     current_price = float(d["close"].iloc[-1])
@@ -179,6 +181,28 @@ def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
         ax.text(x_lab, price, f"  {tag} {price:.5g} ({lv['touches']})",
                 color=color, va="center", ha="left", fontsize=8,
                 fontweight="bold")
+
+    # --- Trade plan: Entry / SL / TP1 / TP2 (same levels as the main chart) ---
+    entry = signal.get("entry")
+    stop = signal.get("stop")
+    target = signal.get("target")
+    tp1 = signal.get("tp1")
+    if target is not None:
+        ax.axhline(target, color=TP_C, lw=1.4, ls="-", zorder=5)          # TP2
+        ax.text(x_lab, target, f"  TP2 {target:.5g}", color=TP_C,
+                va="center", ha="left", fontsize=8, fontweight="bold")
+    if tp1 is not None:
+        ax.axhline(tp1, color=TP_C, lw=1.0, ls="-.", alpha=0.85, zorder=5)  # TP1
+        ax.text(x_lab, tp1, f"  TP1 {tp1:.5g}", color=TP_C, alpha=0.85,
+                va="center", ha="left", fontsize=8)
+    if entry is not None:
+        ax.axhline(entry, color=ENTRY_C, lw=1.4, ls="--", zorder=5)
+        ax.text(x_lab, entry, f"  Entry {entry:.5g}", color=ENTRY_C,
+                va="center", ha="left", fontsize=8, fontweight="bold")
+    if stop is not None:
+        ax.axhline(stop, color=SL_C, lw=1.4, ls="-", zorder=5)
+        ax.text(x_lab, stop, f"  SL {stop:.5g}", color=SL_C,
+                va="center", ha="left", fontsize=8, fontweight="bold")
 
     # --- Last retest before the signal ---
     if retest is not None:
@@ -218,17 +242,24 @@ def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
     ax.set_xlim(-1, n + 9)
 
     tf = signal.get("timeframe", "")
+    src_tf = src_tf or tf
     symbol = signal.get("symbol", "")
-    ax.set_title(f"{symbol}  •  {tf}  •  {direction.upper()}   |   "
-                 f"Support / Resistance map",
+    extra = f"   (for {tf} signal)" if src_tf != tf else ""
+    ax.set_title(f"{symbol}  •  {src_tf}  •  {direction.upper()}   |   "
+                 f"Support / Resistance map{extra}",
                  color=TEXT, fontsize=12, fontweight="bold", loc="left", pad=10)
     sup_n = sum(1 for l in levels if l["kind"] == "support")
     res_n = len(levels) - sup_n
     retest_txt = (f"Last retest: {retest['kind'].upper()} @ {retest['price']:.5g}"
                   if retest else "Last retest: none found")
+    plan = (f"Entry {entry:.5g}   SL {stop:.5g}"
+            + (f"   TP1 {tp1:.5g}" if tp1 is not None else "")
+            + (f"   TP2 {target:.5g}" if target is not None else "")
+            if entry is not None and stop is not None else "")
     ax.text(0, 1.015,
             f"Green = support ({sup_n})   Red = resistance ({res_n})   |   "
-            f"{retest_txt}   |   {n} candles",
+            f"{retest_txt}   |   {n} candles"
+            + (f"\n{plan}" if plan else ""),
             transform=ax.transAxes, color="#787b86", fontsize=9, ha="left")
 
     fig.tight_layout()
