@@ -36,6 +36,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+          TELEGRAM_EXTRA_CHATS: ${{ secrets.TELEGRAM_EXTRA_CHATS }}
           TELEGRAM_ADMIN: ${{ secrets.TELEGRAM_ADMIN }}
           TELEGRAM_AUTOJOIN: "0"
         run: |

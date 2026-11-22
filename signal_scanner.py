@@ -93,15 +93,27 @@ def save_state(state: dict):
         json.dump(state, f, indent=2, default=str)
 
 
+def _chat_list(raw) -> list:
+    """Split a comma/space separated chat-id string into a clean list. Accepts a
+    list/tuple/set as-is. Lets TELEGRAM_CHAT hold several ids (owner + group +
+    users) so every one of them receives signals."""
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        items = str(raw or "").replace(",", " ").split()
+    return [str(c).strip() for c in items if str(c).strip()]
+
+
 def subscribers(state: dict) -> dict:
     """chat_id -> {"name", "active", "added"}. Every chat the bot was added to,
     plus every user/group that sent /start, becomes a signal recipient."""
     return state.setdefault("subscribers", {})
 
 
-def broadcast_chats(state: dict, owner_chat) -> list:
+def broadcast_chats(state: dict, owner_chat, extra=()) -> list:
     """Ordered, de-duplicated list of chats a signal is delivered to: the owner
-    chat plus every active subscriber (users, groups and channels)."""
+    chat(s) named in TELEGRAM_CHAT/TELEGRAM_EXTRA_CHATS plus every active
+    subscriber (users, groups and channels) kept in the state file."""
     out = []
 
     def add(c):
@@ -109,7 +121,10 @@ def broadcast_chats(state: dict, owner_chat) -> list:
         if c and c not in out:
             out.append(c)
 
-    add(owner_chat)
+    for c in _chat_list(owner_chat):
+        add(c)
+    for c in _chat_list(extra):
+        add(c)
     for cid, info in subscribers(state).items():
         if info.get("active", True):
             add(cid)
@@ -666,10 +681,22 @@ def handle_commands(token, chat, cfg):
             continue
 
         msg = upd.get("message") or upd.get("channel_post") or {}
+        mchat = msg.get("chat") or {}
+        chat_id = str(mchat.get("id", ""))
         text = (msg.get("text") or "").strip()
+        # Anyone the bot hears from (a user DMing it, or a group it was added to)
+        # becomes a signal recipient automatically — no /start required. An
+        # explicit /pause still wins because setdefault never overwrites it.
+        if chat_id:
+            _frm = msg.get("from") or {}
+            _nm = ((_frm.get("first_name", "") +
+                    (" @" + _frm["username"] if _frm.get("username") else "")).strip()
+                   or mchat.get("title", "") or chat_id)
+            subscribers(state).setdefault(chat_id, {
+                "name": _nm, "active": True,
+                "added": datetime.now(timezone.utc).isoformat()})
         if not text.startswith("/"):
             continue
-        chat_id = str(msg.get("chat", {}).get("id", ""))
         sender = str((msg.get("from") or {}).get("id", ""))
         is_admin = (chat_id in admins) or (sender in admins)
         parts = text.split()
@@ -777,7 +804,7 @@ def handle_commands(token, chat, cfg):
 
 
 def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_chat,
-              strict=False):
+              extra_chats=(), strict=False):
     # Answer any pending bot commands first (so /status etc. are responsive).
     handle_commands(tg_token, tg_chat,
                     {"symbols": symbols, "timeframes": timeframes, "rr": rr,
@@ -788,8 +815,8 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
     muted = state.get("muted", False)
     open_positions = state.get("open_positions", {})
     seen = set(state.get("seen_entries", []))
-    # Deliver every signal to the owner chat plus every active subscriber/group.
-    chats = broadcast_chats(state, tg_chat)
+    # Deliver every signal to the configured chat(s) plus every active subscriber.
+    chats = broadcast_chats(state, tg_chat, extra_chats)
 
     for symbol in symbols:
         for tf in timeframes:
@@ -890,7 +917,7 @@ def _sample_from_data(df, symbol, tf, df_sr=None):
     }
 
 
-def run_test(tg_token, tg_chat, webhook, broadcast=False):
+def run_test(tg_token, tg_chat, webhook, broadcast=False, extra_chats=()):
     """Send realistic sample alerts (with the swing high/low + OTE chart) through
     the real delivery path so the user sees exactly how signals look. One BUY and
     one SELL are sent when available, so both SL/TP rule orientations are shown.
@@ -899,11 +926,11 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False):
     groups and channels) plus the owner chat, so everyone can confirm delivery."""
     if broadcast:
         state = load_state()
-        chats = broadcast_chats(state, tg_chat)
+        chats = broadcast_chats(state, tg_chat, extra_chats)
         subs = subscribers(state)
         print(f"=== TEST BROADCAST -> {len(chats)} recipient(s) ===")
         for c in chats:
-            tag = subs.get(c, {}).get("name", "") or "owner chat"
+            tag = subs.get(c, {}).get("name", "") or "configured chat"
             res = (_tg_call(tg_token, "getChat", chat_id=c).get("result") or {})
             kind = res.get("type", "")
             title = (res.get("title") or res.get("username")
@@ -1021,18 +1048,29 @@ def main():
                     help="verify Deriv synthetic-index data access and exit")
     ap.add_argument("--webhook", default=None)
     ap.add_argument("--telegram-token", default=None)
-    ap.add_argument("--telegram-chat", default=None)
+    ap.add_argument("--telegram-chat", default=None,
+                    help="chat id(s) to send to; comma-separated to reach several "
+                         "(owner + group + users) at once")
+    ap.add_argument("--extra-chats", default=os.environ.get("TELEGRAM_EXTRA_CHATS", ""),
+                    help="extra chats to deliver every signal to (group/user ids), "
+                         "comma-separated or space-separated")
     args = ap.parse_args()
 
+    # The primary chat drives admin notices; extra chats only receive signals.
+    # Both accept a comma-separated list, so TELEGRAM_CHAT may name several ids.
+    _chat_ids = _chat_list(args.telegram_chat)
+    tg_chat = _chat_ids[0] if _chat_ids else None
+    extra_chats = _chat_ids[1:] + _chat_list(args.extra_chats)
+
     if args.test:
-        run_test(args.telegram_token, args.telegram_chat, args.webhook,
-                 broadcast=args.broadcast)
+        run_test(args.telegram_token, tg_chat, args.webhook,
+                 broadcast=args.broadcast, extra_chats=extra_chats)
         return
 
     if args.commands:
         symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
         timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip() in TF_CONFIG]
-        handle_commands(args.telegram_token, args.telegram_chat,
+        handle_commands(args.telegram_token, tg_chat,
                         {"symbols": symbols, "timeframes": timeframes, "rr": args.rr,
                          "admins": [x.strip() for x in
                                     os.environ.get("TELEGRAM_ADMIN", "").split(",")
@@ -1045,8 +1083,8 @@ def main():
         print("Deriv symbols:", ", ".join(f"{k} ({v})" for k, v in DERIV_SYMBOLS.items()))
         msg = check_connectivity()
         print(msg)
-        if args.telegram_token and args.telegram_chat:
-            send_telegram_text(args.telegram_token, args.telegram_chat, msg)
+        if args.telegram_token and tg_chat:
+            send_telegram_text(args.telegram_token, tg_chat, msg)
         return
 
     if not acquire_lock():
@@ -1054,14 +1092,16 @@ def main():
 
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip() in TF_CONFIG]
-    tgt = "Telegram" if (args.telegram_token and args.telegram_chat) else \
+    tgt = "Telegram" if (args.telegram_token and tg_chat) else \
           ("webhook" if args.webhook else "console only")
     print(f"Scanner: {symbols} | TF {timeframes} | RR {args.rr} | delivery: {tgt}")
+    if tg_chat:
+        print(f"Signal recipients: {broadcast_chats(load_state(), tg_chat, extra_chats)}")
     mode = "continuous" if args.watch else ("loop (self-chaining)" if args.loop else "single scan")
     print(f"Mode: {mode}\n")
 
     args_kw = dict(webhook=args.webhook, tg_token=args.telegram_token,
-                   tg_chat=args.telegram_chat, strict=args.strict)
+                   tg_chat=tg_chat, extra_chats=extra_chats, strict=args.strict)
 
     if args.loop:
         # Self-chaining run: queue the successor immediately (it waits in the
@@ -1098,7 +1138,7 @@ def main():
                 slept += chunk
                 if args.telegram_token:
                     try:
-                        handle_commands(args.telegram_token, args.telegram_chat, cmd_cfg)
+                        handle_commands(args.telegram_token, tg_chat, cmd_cfg)
                     except Exception:
                         pass
         print(f"Loop window finished after {scans} scans.")
