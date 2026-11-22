@@ -735,7 +735,7 @@ def run_test(tg_token, tg_chat, webhook):
     sent = 0
     for tf in ("15m", "30m"):
         df_ltf, sig = None, None
-        for symbol in ("GBPUSD=X", "EURUSD=X", "BTC-USD"):
+        for symbol in ("GBPUSD=X", "EURUSD=X", "USDJPY=X", "AUDUSD=X", "BTC-USD"):
             try:
                 htf, period = TF_CONFIG[tf]
                 d, _ = fetch_recent(symbol, tf, htf, period)
