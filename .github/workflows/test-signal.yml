@@ -1,0 +1,31 @@
+name: Send Test Signal
+
+# Manual trigger: sends a sample signal (including the 15m support/resistance
+# chart) to the configured Telegram chat, exactly how live alerts look.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test-signal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt
+
+      - name: Send test signal
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          python signal_scanner.py --test \
+            --telegram-token "$TG_TOKEN" \
+            --telegram-chat "$TG_CHAT"
