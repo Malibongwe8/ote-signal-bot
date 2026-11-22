@@ -58,7 +58,7 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
 
     # --- Right-side labels ---
     x_lab = n - 0.5
-    ax.text(x_lab, entry, f"  Entry {entry:.5g}", color=ENTRY_C,
+    ax.text(x_lab, entry, f"  Entry {entry:.5g} (current price)", color=ENTRY_C,
             va="center", ha="left", fontsize=9, fontweight="bold")
     if signal.get("type") in ("EXIT", "TP1"):
         ex = signal.get("exit", entry)
@@ -104,12 +104,25 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
         ax.scatter([(n - 1) - off_lo], [sl_p], marker="o", s=55,
                    facecolors="none", edgecolors=SW, linewidths=1.4, zorder=7)
 
-    # --- Entry marker ---
+    # --- Entry marker: sits on the entry price, which is the current price
+    #     (the last candle's close), so entry and price line up exactly. ---
     ax.axvline(n - 1, color=ENTRY_C, lw=0.8, ls=":", alpha=0.6, zorder=1)
     marker = "^" if is_long else "v"
     mcolor = UP if is_long else DOWN
-    ymark = min(stop, entry) if is_long else max(stop, entry)
-    ax.scatter([n - 1], [ymark], marker=marker, s=160, color=mcolor, zorder=5)
+    ax.scatter([n - 1], [entry], marker=marker, s=160, color=mcolor, zorder=6)
+
+    # --- Frame the view on the trade plan + the visible candles. The plan
+    #     (Entry / SL / TP1 / TP2) always hugs the price action; far-off swing
+    #     or OTE lines are drawn but never stretch the scale and push the plan
+    #     away from the entry. ---
+    lo = min(entry, stop, target)
+    hi = max(entry, stop, target)
+    if tp1 is not None:
+        lo, hi = min(lo, tp1), max(hi, tp1)
+    lo = min(lo, float(d["low"].min()))
+    hi = max(hi, float(d["high"].max()))
+    pad = (hi - lo) * 0.06 or 1e-9
+    ax.set_ylim(lo - pad, hi + pad)
 
     # --- Styling to mimic TradingView ---
     ax.tick_params(colors=TEXT, labelsize=8)
@@ -224,11 +237,13 @@ def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
             ha=ha, va="center", zorder=9,
             arrowprops=dict(arrowstyle="->", color=color, lw=1.4))
 
-    # --- Signal marker (entry bar = last candle) ---
+    # --- Signal marker: on the entry (= the current price of the trade) so it
+    #     lines up with the Entry line. ---
     direction = signal.get("direction", "")
     is_long = direction == "long"
     ax.axvline(n - 1, color=ENTRY_C, lw=0.8, ls=":", alpha=0.6, zorder=1)
-    ax.scatter([n - 1], [current_price], marker="^" if is_long else "v", s=160,
+    mark_price = entry if entry is not None else current_price
+    ax.scatter([n - 1], [mark_price], marker="^" if is_long else "v", s=160,
                color=UP if is_long else DOWN, zorder=7)
 
     # --- Styling ---
