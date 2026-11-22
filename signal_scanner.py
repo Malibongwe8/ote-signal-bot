@@ -154,10 +154,12 @@ def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
     c = df_ltf["close"].values
     if not in_killzone(ts):
         return None
-    # Direction is decided by the last retest of a support/resistance level:
+    # Direction is decided by the last retest of a support/resistance level on
+    # the S/R map (built on >=15m candles, same data the chart draws):
     # a retest of support -> BUY (long); a retest of resistance -> SELL (short).
     # This intentionally overrides the higher-timeframe bias.
-    _, _sr_levels, _sr_tol, retest = sr_chart_data(df_ltf)
+    df_sr = df_htf if sr_source_tf(tf) != tf else df_ltf
+    _, _sr_levels, _sr_tol, retest = sr_chart_data(df_sr)
     if retest:
         direction = "long" if retest["kind"] == "support" else "short"
         retest_kind = retest["kind"]
@@ -357,10 +359,11 @@ def _post_photo(path, caption, token, chat):
     urllib.request.urlopen(req, timeout=25)
 
 
-def send_telegram_photo(signal, df_ltf, token, chat):
+def send_telegram_photo(signal, df_ltf, token, chat, df_sr=None):
     """Render a TradingView-style chart and send it with the signal as caption.
     A secondary support/resistance chart is sent afterwards for every scanned
-    timeframe; that map is always built on at least 15m candles."""
+    timeframe; that map is built on at least 15m candles (``df_sr``), the same
+    data the direction decision used."""
     try:
         import tempfile, os as _os
         from chart import render_chart
@@ -370,12 +373,13 @@ def send_telegram_photo(signal, df_ltf, token, chat):
         _post_photo(path, _format(signal), token, chat)
         # Secondary image: support/resistance map (built on >=15m candles).
         tf = str(signal.get("timeframe"))
-        try:
-            df_sr = (df_ltf if sr_source_tf(tf) == tf
-                     else fetch_sr_source(signal.get("symbol"), tf, df_ltf))
-        except Exception as e:
-            print(f"  (S/R source fetch failed: {e})", file=sys.stderr)
-            df_sr = df_ltf
+        if df_sr is None:
+            try:
+                df_sr = (df_ltf if sr_source_tf(tf) == tf
+                         else fetch_sr_source(signal.get("symbol"), tf, df_ltf))
+            except Exception as e:
+                print(f"  (S/R source fetch failed: {e})", file=sys.stderr)
+                df_sr = df_ltf
         send_telegram_sr_photo(signal, df_sr, token, chat)
     except Exception as e:
         print(f"  (telegram photo failed: {e})", file=sys.stderr)
@@ -411,13 +415,13 @@ def send_telegram_sr_photo(signal, df_sr, token, chat):
         print(f"  (telegram S/R photo failed: {e})", file=sys.stderr)
 
 
-def emit(signal: dict, webhook, tg_token, tg_chat, df_ltf=None):
+def emit(signal: dict, webhook, tg_token, tg_chat, df_ltf=None, df_sr=None):
     print(f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}Z] " + _format(signal).replace("\n", " | "),
           flush=True)
     append_log(signal)
     if tg_token and tg_chat:
         if df_ltf is not None:
-            send_telegram_photo(signal, df_ltf, tg_token, tg_chat)
+            send_telegram_photo(signal, df_ltf, tg_token, tg_chat, df_sr=df_sr)
         else:
             send_telegram(signal, tg_token, tg_chat)
     if webhook:
@@ -672,12 +676,15 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 continue
 
             key = f"{symbol}|{tf}"
+            # Same S/R source the direction decision and chart use (>=15m candles).
+            df_sr = df_htf if sr_source_tf(tf) != tf else df_ltf
             pos = open_positions.get(key)
             if pos:
                 exit_sig = check_open_position(pos, df_ltf)
                 if exit_sig:
                     if not muted:
-                        emit(exit_sig, webhook, tg_token, tg_chat, df_ltf=df_ltf)
+                        emit(exit_sig, webhook, tg_token, tg_chat, df_ltf=df_ltf,
+                             df_sr=df_sr)
                     else:
                         print(f"[muted] {_format(exit_sig).splitlines()[0]}")
                     if exit_sig["type"] == "EXIT":
@@ -694,7 +701,8 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 k = f"{key}|{sig['bar_time']}|{sig['direction']}"
                 if k not in seen:
                     if not muted:
-                        emit(sig, webhook, tg_token, tg_chat, df_ltf=df_ltf)
+                        emit(sig, webhook, tg_token, tg_chat, df_ltf=df_ltf,
+                             df_sr=df_sr)
                     else:
                         print(f"[muted] {_format(sig).splitlines()[0]}")
                     seen.add(k)
@@ -706,16 +714,18 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
     save_state(state)
 
 
-def _sample_from_data(df, symbol, tf):
+def _sample_from_data(df, symbol, tf, df_sr=None):
     """Build a realistic ENTRY sample from live data so the preview chart shows
-    the actual swing high/low the OTE is drawn on."""
+    the actual swing high/low the OTE is drawn on. Direction follows the S/R
+    source (>=15m candles) exactly like live signals."""
     atr = _atr(df, 14)
     sh, sl = _fractal_swings(df, lookback=3)
     i = len(df) - 1
     if len(sh) < 2 or len(sl) < 2:
         return None
-    # Same rule as live signals: the last retest of a level sets the direction.
-    _, _lvl, _tol, retest = sr_chart_data(df)
+    # Same rule as live signals: the last retest on the S/R map sets direction.
+    src = df_sr if df_sr is not None else df
+    _, _lvl, _tol, retest = sr_chart_data(src)
     if retest:
         direction = "long" if retest["kind"] == "support" else "short"
     else:
@@ -757,16 +767,17 @@ def run_test(tg_token, tg_chat, webhook):
     """Send a realistic sample alert (with the swing high/low + OTE chart) through
     the real delivery path so the user sees exactly how a signal will look."""
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
-    df_ltf, sig = None, None
+    df_ltf, df_sr, sig = None, None, None
     for symbol, tf in [("GBPUSD=X", "5m"), ("EURUSD=X", "5m"),
                        ("BTC-USD", "15m"), ("GBPUSD=X", "30m"),
                        ("EURUSD=X", "1h")]:
         try:
             htf, period = TF_CONFIG[tf]
-            d, _ = fetch_recent(symbol, tf, htf, period)
-            s = _sample_from_data(d, symbol, tf) if len(d) > 80 else None
+            d, d_htf = fetch_recent(symbol, tf, htf, period)
+            src = d_htf if sr_source_tf(tf) != tf else d
+            s = _sample_from_data(d, symbol, tf, src) if len(d) > 80 else None
             if s:
-                df_ltf, sig = d, s
+                df_ltf, df_sr, sig = d, src, s
                 break
         except Exception as e:
             print("  (test fetch failed:", e, ")")
@@ -782,7 +793,7 @@ def run_test(tg_token, tg_chat, webhook):
     print("-" * 44 + "\n")
     if tg_token and tg_chat:
         if df_ltf is not None:
-            send_telegram_photo(sig, df_ltf, tg_token, tg_chat)
+            send_telegram_photo(sig, df_ltf, tg_token, tg_chat, df_sr=df_sr)
         else:
             send_telegram(sig, tg_token, tg_chat)
         print("Sent test signal to Telegram (chart includes swing high/low + OTE zone).")
