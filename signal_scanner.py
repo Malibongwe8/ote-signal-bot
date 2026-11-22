@@ -276,11 +276,15 @@ def _exit_signal(pos, outcome, price):
 # --------------------------------------------------------------------------- #
 def _format(signal: dict) -> str:
     if signal["type"] == "ENTRY":
+        why = (f"\nRetest: {signal['retest_kind'].upper()} @ {signal['retest_price']}"
+               f" -> {'BUY' if signal['direction'] == 'long' else 'SELL'}"
+               if signal.get("retest_kind") else "")
         return (f"OTE ENTRY [{signal.get('timeframe')}] {signal['symbol']} "
                 f"{signal['direction'].upper()}\n"
                 f"Entry {signal['entry']} | SL {signal['stop']}\n"
                 f"TP1 {signal.get('tp1')} (1R - take 50%) | TP2 {signal['target']}\n"
-                f"Confluence: {'+'.join(signal['confluence'])} | bias {signal['htf_bias']}")
+                f"Confluence: {'+'.join(signal['confluence'])} | bias {signal['htf_bias']}"
+                f"{why}")
     if signal["type"] == "TP1":
         return (f"OTE TP1 HIT [{signal.get('timeframe')}] {signal['symbol']} "
                 f"{signal['direction'].upper()}\n"
@@ -678,10 +682,20 @@ def _sample_from_data(df, symbol, tf):
     i = len(df) - 1
     if len(sh) < 2 or len(sl) < 2:
         return None
-    sw_high, sw_low = sh[-1], sl[-1]
-    if sw_high.price <= sw_low.price:
-        return None
-    direction = "short" if sw_high.index > sw_low.index else "long"
+    # Same rule as live signals: the last retest of a level sets the direction.
+    _, _lvl, _tol, retest = sr_chart_data(df)
+    if retest:
+        direction = "long" if retest["kind"] == "support" else "short"
+    else:
+        direction = "short" if sh[-1].index > sl[-1].index else "long"
+    if direction == "long":
+        sw_low, sw_high = sl[-1], sh[-1]
+        if sw_low.index >= sw_high.index or sw_high.price <= sw_low.price:
+            return None
+    else:
+        sw_high, sw_low = sh[-1], sl[-1]
+        if sw_high.index >= sw_low.index or sw_high.price <= sw_low.price:
+            return None
     entry = float(df["close"].iloc[i])
     lv = build_levels(direction, entry, float(atr[i]), sw_low.price, sw_high.price, 2.0)
     if lv is None:
@@ -701,6 +715,8 @@ def _sample_from_data(df, symbol, tf):
         "ote_top": round(max(zones[0], zones[2]), 5),
         "ote_bottom": round(min(zones[0], zones[2]), 5),
         "confluence": ["FVG", "OB"],
+        "retest_kind": retest["kind"] if retest else None,
+        "retest_price": round(retest["price"], 5) if retest else None,
         "detected_at": datetime.now(timezone.utc).isoformat(),
     }
 
