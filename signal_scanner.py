@@ -187,7 +187,9 @@ def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
         sw_high, sw_low = rh[-1], rl[-1]
         if sw_high.index >= sw_low.index or sw_high.price <= sw_low.price:
             return None
-        zones = ote_zones(sw_high.price, sw_low.price, "short")
+        # ote_zones expects (swing_low, swing_high); passing them the other way
+        # round returned the long zone and made sells trigger near the low.
+        zones = ote_zones(sw_low.price, sw_high.price, "short")
 
     if not price_in_ote(c[i], zones, direction):
         return None
@@ -764,39 +766,55 @@ def _sample_from_data(df, symbol, tf, df_sr=None):
 
 
 def run_test(tg_token, tg_chat, webhook):
-    """Send a realistic sample alert (with the swing high/low + OTE chart) through
-    the real delivery path so the user sees exactly how a signal will look."""
+    """Send realistic sample alerts (with the swing high/low + OTE chart) through
+    the real delivery path so the user sees exactly how signals look. One BUY and
+    one SELL are sent when available, so both SL/TP rule orientations are shown."""
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
-    df_ltf, df_sr, sig = None, None, None
-    for symbol, tf in [("GBPUSD=X", "5m"), ("EURUSD=X", "5m"),
-                       ("BTC-USD", "15m"), ("GBPUSD=X", "30m"),
-                       ("EURUSD=X", "1h")]:
+    candidates = [("EURUSD=X", "5m"), ("GBPUSD=X", "5m"), ("BTC-USD", "15m"),
+                  ("GBPUSD=X", "30m"), ("EURUSD=X", "1h"), ("ETH-USD", "15m"),
+                  ("USDCHF=X", "1h"), ("NZDUSD=X", "15m"), ("^N225", "15m"),
+                  ("^FTSE", "15m")]
+    picked = {}  # direction -> (df_ltf, df_sr, sig)
+    for symbol, tf in candidates:
+        if "long" in picked and "short" in picked:
+            break
         try:
             htf, period = TF_CONFIG[tf]
             d, d_htf = fetch_recent(symbol, tf, htf, period)
             src = d_htf if sr_source_tf(tf) != tf else d
             s = _sample_from_data(d, symbol, tf, src) if len(d) > 80 else None
-            if s:
-                df_ltf, df_sr, sig = d, src, s
-                break
+            if s and s["direction"] not in picked:
+                picked[s["direction"]] = (d, src, s)
         except Exception as e:
             print("  (test fetch failed:", e, ")")
-    if sig is None:
+
+    sent = 0
+    for direction in ("long", "short"):
+        if direction not in picked:
+            continue
+        df_ltf, df_sr, sig = picked[direction]
+        print("-" * 44)
+        print(_format(sig))
+        print("-" * 44 + "\n")
+        if tg_token and tg_chat:
+            send_telegram_photo(sig, df_ltf, tg_token, tg_chat, df_sr=df_sr)
+            sent += 1
+
+    if not picked:
         now = datetime.now(timezone.utc).isoformat()
         sig = {"type": "ENTRY", "symbol": "BTC-USD", "timeframe": "15m",
                "direction": "short", "bar_time": now, "entry": 81250.5,
                "stop": 81940.0, "tp1": 80561.0, "target": 79871.5, "rr": 2.0,
                "htf_bias": "bearish", "confluence": ["FVG", "Sweep(BSL)"],
                "detected_at": now}
-    print("-" * 44)
-    print(_format(sig))
-    print("-" * 44 + "\n")
-    if tg_token and tg_chat:
-        if df_ltf is not None:
-            send_telegram_photo(sig, df_ltf, tg_token, tg_chat, df_sr=df_sr)
-        else:
+        print(_format(sig) + "\n")
+        if tg_token and tg_chat:
             send_telegram(sig, tg_token, tg_chat)
-        print("Sent test signal to Telegram (chart includes swing high/low + OTE zone).")
+            sent = 1
+
+    if tg_token and tg_chat:
+        print(f"Sent {sent} test signal(s) to Telegram "
+              "(each includes the main chart + the S/R map).")
     else:
         print("No Telegram token configured -> PREVIEW ONLY, nothing was sent.")
 

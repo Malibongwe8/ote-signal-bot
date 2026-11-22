@@ -549,7 +549,9 @@ def run_strategy(df_ltf: pd.DataFrame, df_htf: pd.DataFrame,
             sw_low = recent_lows[-1]
             if sw_high.index >= sw_low.index or sw_high.price <= sw_low.price:
                 continue
-            zones = ote_zones(sw_high.price, sw_low.price, "short")
+            # ote_zones expects (swing_low, swing_high); the swapped order
+            # returned the long zone and made sells trigger near the low.
+            zones = ote_zones(sw_low.price, sw_high.price, "short")
 
         # Current price must be inside OTE zone
         cur_price = c[i]
