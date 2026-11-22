@@ -1,0 +1,38 @@
+name: Show Signal Requests
+
+# Temporary helper: restores the scanner's cached state and prints every
+# signal request it has recorded (user id, name, status).
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore scanner state
+        uses: actions/cache/restore@v4
+        with:
+          path: scanner_state.json
+          key: scanner-state-manual
+          restore-keys: |
+            scanner-state-
+
+      - name: Print recorded requests
+        run: |
+          python3 - <<'PY'
+          import json, os
+          if not os.path.exists("scanner_state.json"):
+              print("No scanner_state.json restored (nothing recorded yet).")
+              raise SystemExit(0)
+          s = json.load(open("scanner_state.json"))
+          joins = s.get("joins", [])
+          print("autojoin:", s.get("autojoin"))
+          print("total requests recorded:", len(joins))
+          pending = [j for j in joins if j.get("status") == "pending"]
+          print("pending:", len(pending))
+          for j in joins:
+              print(f"  {j.get('uid')} | {j.get('name')} | {j.get('status')} | chat {j.get('chat')}")
+          PY
