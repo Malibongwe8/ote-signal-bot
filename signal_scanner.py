@@ -93,6 +93,29 @@ def save_state(state: dict):
         json.dump(state, f, indent=2, default=str)
 
 
+def subscribers(state: dict) -> dict:
+    """chat_id -> {"name", "active", "added"}. Every chat the bot was added to,
+    plus every user/group that sent /start, becomes a signal recipient."""
+    return state.setdefault("subscribers", {})
+
+
+def broadcast_chats(state: dict, owner_chat) -> list:
+    """Ordered, de-duplicated list of chats a signal is delivered to: the owner
+    chat plus every active subscriber (users, groups and channels)."""
+    out = []
+
+    def add(c):
+        c = str(c) if c else ""
+        if c and c not in out:
+            out.append(c)
+
+    add(owner_chat)
+    for cid, info in subscribers(state).items():
+        if info.get("active", True):
+            add(cid)
+    return out
+
+
 def append_log(signal: dict):
     with open(LOG_FILE, "a") as f:
         f.write(json.dumps(signal, default=str) + "\n")
@@ -422,10 +445,14 @@ def emit(signal: dict, webhook, tg_token, tg_chat, df_ltf=None, df_sr=None):
           flush=True)
     append_log(signal)
     if tg_token and tg_chat:
-        if df_ltf is not None:
-            send_telegram_photo(signal, df_ltf, tg_token, tg_chat, df_sr=df_sr)
-        else:
-            send_telegram(signal, tg_token, tg_chat)
+        chats = tg_chat if isinstance(tg_chat, (list, tuple, set)) else [tg_chat]
+        for c in chats:
+            if not c:
+                continue
+            if df_ltf is not None:
+                send_telegram_photo(signal, df_ltf, tg_token, c, df_sr=df_sr)
+            else:
+                send_telegram(signal, tg_token, c)
     if webhook:
         try:
             import urllib.request
@@ -449,6 +476,8 @@ HELP_TEXT = (
     "  /id        — show this chat / user id\n"
     "  /help      — this message\n"
     "Admin only\n"
+    "  /subs                — list signal subscribers\n"
+    "  /addchat <chat_id>   — add a chat/group as a signal recipient\n"
     "  /mute  /unmute       — pause / resume alerts\n"
     "  /autojoin on|off     — auto-approve join requests\n"
     "  /pending             — list recent signal requests & status\n"
@@ -457,9 +486,16 @@ HELP_TEXT = (
     "  /broadcast <text>    — post a message to the channel\n"
 )
 
+# What a regular subscriber sees: they can only pause or resume their own feed.
+SUBSCRIBER_HELP_TEXT = (
+    "OTE Signal Bot — you are subscribed to signals.\n"
+    "  /pause  (or /stop)  — stop receiving signals\n"
+    "  /resume (or /start) — start receiving signals again\n"
+    "  /id                 — show this chat / user id\n"
+)
 
-SAFE_COMMANDS = {"/id", "/help", "/start", "/status", "/positions",
-                 "/last", "/symbols", "/stats"}
+# Commands a non-admin subscriber may use (everything else is admin-only).
+SUBSCRIBER_COMMANDS = {"/id", "/help", "/start", "/resume", "/pause", "/stop"}
 
 
 def _tg_call(token, method, **params):
@@ -589,17 +625,44 @@ def handle_commands(token, chat, cfg):
                 status = "pending"
             joins.append({"uid": uid, "chat": jc, "name": name, "status": status})
             handled += 1
+            # Approving a request adds the user AND the channel/group they asked
+            # to join to the signal recipients.
+            subs = subscribers(state)
+            _now = datetime.now(timezone.utc).isoformat()
+            if jc:
+                subs.setdefault(jc, {"name": cht or jc, "active": True, "added": _now})
+            if uid:
+                subs.setdefault(uid, {"name": name or uid, "active": True, "added": _now})
             # Surface every request to the admin's chat so nothing is approved or
             # held without them seeing it. Pending ones get one-tap commands.
             who = name or uid
             if status == "pending":
                 send_telegram_text(token, chat,
                     f"New signal request: {who}\nUser id: {uid}"
-                    + (f"\nChat: {cht}" if cht else "")
+                    + (f"\nChat: {cht} ({jc})" if cht else (f"\nChat: {jc}" if jc else ""))
                     + f"\n\nApprove: /approve {uid}\nDecline: /decline {uid}")
             else:
                 send_telegram_text(token, chat,
                     f"Signal request ({status}): {who} (user id {uid})")
+            continue
+
+        # --- the bot was added to (or removed from) a group / channel ---
+        mcm = upd.get("my_chat_member")
+        if mcm:
+            ch = mcm.get("chat") or {}
+            cid = str(ch.get("id", ""))
+            newst = (mcm.get("new_chat_member") or {}).get("status", "")
+            subs = subscribers(state)
+            if cid and newst in ("member", "administrator"):
+                subs.setdefault(cid, {"name": ch.get("title", cid), "active": True,
+                                      "added": datetime.now(timezone.utc).isoformat()})
+                send_telegram_text(token, chat,
+                    f"Connected: {ch.get('title', cid)} (chat {cid}) — "
+                    "signals will be sent here.")
+            elif cid and newst in ("left", "kicked"):
+                if cid in subs:
+                    subs[cid]["active"] = False
+            handled += 1
             continue
 
         msg = upd.get("message") or upd.get("channel_post") or {}
@@ -612,22 +675,61 @@ def handle_commands(token, chat, cfg):
         parts = text.split()
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
-        if not is_admin and cmd not in SAFE_COMMANDS:
-            send_telegram_text(token, chat_id, "Admin-only command. Send /help.")
+        if not is_admin and cmd not in SUBSCRIBER_COMMANDS:
+            send_telegram_text(token, chat_id,
+                "Subscribers can pause or resume with /pause and /resume.")
             handled += 1
             continue
 
-        if cmd == "/start" and not is_admin:
-            # A non-admin opened the bot to receive signals -> let the admin know
-            # who asked, so they can approve them into the channel.
-            frm = msg.get("from") or {}
-            who = (frm.get("first_name", "") +
-                   (" @" + frm["username"] if frm.get("username") else "")).strip()
-            send_telegram_text(token, chat,
-                f"New signal request: {who or sender}\nUser id: {sender}")
+        if cmd in ("/start", "/resume", "/pause", "/stop"):
+            if is_admin and cmd == "/start":
+                send_telegram_text(token, chat_id, HELP_TEXT)
+            else:
+                # A subscriber controls only their own feed: resume or pause.
+                active = cmd in ("/start", "/resume")
+                frm = msg.get("from") or {}
+                title = (msg.get("chat") or {}).get("title", "")
+                who = ((frm.get("first_name", "") +
+                        (" @" + frm["username"] if frm.get("username") else "")).strip()
+                       or title or chat_id)
+                subs = subscribers(state)
+                subs[chat_id] = {
+                    "name": who, "active": active,
+                    "added": subs.get(chat_id, {}).get(
+                        "added", datetime.now(timezone.utc).isoformat())}
+                send_telegram_text(token, chat_id,
+                    ("Subscribed — signals will be sent here.\n" if active else
+                     "Paused — no more signals will be sent here.\n")
+                    + SUBSCRIBER_HELP_TEXT)
+                if active and str(chat_id) != str(chat):
+                    send_telegram_text(token, chat,
+                        f"New subscriber: {who} (chat {chat_id})")
+            handled += 1
+            continue
 
         if cmd == "/id":
             send_telegram_text(token, chat_id, f"chat id: {chat_id}\nuser id: {sender}")
+        elif cmd == "/help":
+            send_telegram_text(token, chat_id,
+                               HELP_TEXT if is_admin else SUBSCRIBER_HELP_TEXT)
+        elif cmd == "/subs":
+            subs = subscribers(state)
+            lines = [f"{c} — {i.get('name')} "
+                     f"[{'ON' if i.get('active', True) else 'paused'}]"
+                     for c, i in subs.items()]
+            send_telegram_text(token, chat_id,
+                ("Signal subscribers:\n" + "\n".join(lines)) if lines
+                else "No subscribers yet.")
+        elif cmd == "/addchat":
+            if args:
+                cid = args[0]
+                subscribers(state)[cid] = {
+                    "name": args[1] if len(args) > 1 else cid, "active": True,
+                    "added": datetime.now(timezone.utc).isoformat()}
+                send_telegram_text(token, chat_id,
+                    f"Added chat {cid} to signal recipients.")
+            else:
+                send_telegram_text(token, chat_id, "Usage: /addchat <chat_id> [name]")
         elif cmd == "/test":
             run_test(token, chat_id, None)
         elif cmd == "/broadcast":
@@ -686,6 +788,8 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
     muted = state.get("muted", False)
     open_positions = state.get("open_positions", {})
     seen = set(state.get("seen_entries", []))
+    # Deliver every signal to the owner chat plus every active subscriber/group.
+    chats = broadcast_chats(state, tg_chat)
 
     for symbol in symbols:
         for tf in timeframes:
@@ -706,7 +810,7 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 exit_sig = check_open_position(pos, df_ltf)
                 if exit_sig:
                     if not muted:
-                        emit(exit_sig, webhook, tg_token, tg_chat, df_ltf=df_ltf,
+                        emit(exit_sig, webhook, tg_token, chats, df_ltf=df_ltf,
                              df_sr=df_sr)
                     else:
                         print(f"[muted] {_format(exit_sig).splitlines()[0]}")
@@ -724,7 +828,7 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 k = f"{key}|{sig['bar_time']}|{sig['direction']}"
                 if k not in seen:
                     if not muted:
-                        emit(sig, webhook, tg_token, tg_chat, df_ltf=df_ltf,
+                        emit(sig, webhook, tg_token, chats, df_ltf=df_ltf,
                              df_sr=df_sr)
                     else:
                         print(f"[muted] {_format(sig).splitlines()[0]}")
