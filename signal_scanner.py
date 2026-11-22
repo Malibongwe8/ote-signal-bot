@@ -451,7 +451,7 @@ HELP_TEXT = (
     "Admin only\n"
     "  /mute  /unmute       — pause / resume alerts\n"
     "  /autojoin on|off     — auto-approve join requests\n"
-    "  /pending             — list recent join requests\n"
+    "  /pending             — list recent signal requests & status\n"
     "  /approve <user_id>   — approve a join request\n"
     "  /decline <user_id>   — decline a join request\n"
     "  /broadcast <text>    — post a message to the channel\n"
@@ -579,6 +579,7 @@ def handle_commands(token, chat, cfg):
             frm = jr.get("from") or {}
             uid = str(frm.get("id", ""))
             jc = str((jr.get("chat") or {}).get("id", ""))
+            cht = (jr.get("chat") or {}).get("title", "")
             name = (frm.get("first_name", "") +
                     (" @" + frm["username"] if frm.get("username") else "")).strip()
             if autojoin and uid and jc:
@@ -588,6 +589,17 @@ def handle_commands(token, chat, cfg):
                 status = "pending"
             joins.append({"uid": uid, "chat": jc, "name": name, "status": status})
             handled += 1
+            # Surface every request to the admin's chat so nothing is approved or
+            # held without them seeing it. Pending ones get one-tap commands.
+            who = name or uid
+            if status == "pending":
+                send_telegram_text(token, chat,
+                    f"New signal request: {who}\nUser id: {uid}"
+                    + (f"\nChat: {cht}" if cht else "")
+                    + f"\n\nApprove: /approve {uid}\nDecline: /decline {uid}")
+            else:
+                send_telegram_text(token, chat,
+                    f"Signal request ({status}): {who} (user id {uid})")
             continue
 
         msg = upd.get("message") or upd.get("channel_post") or {}
@@ -604,6 +616,15 @@ def handle_commands(token, chat, cfg):
             send_telegram_text(token, chat_id, "Admin-only command. Send /help.")
             handled += 1
             continue
+
+        if cmd == "/start" and not is_admin:
+            # A non-admin opened the bot to receive signals -> let the admin know
+            # who asked, so they can approve them into the channel.
+            frm = msg.get("from") or {}
+            who = (frm.get("first_name", "") +
+                   (" @" + frm["username"] if frm.get("username") else "")).strip()
+            send_telegram_text(token, chat,
+                f"New signal request: {who or sender}\nUser id: {sender}")
 
         if cmd == "/id":
             send_telegram_text(token, chat_id, f"chat id: {chat_id}\nuser id: {sender}")
@@ -622,11 +643,11 @@ def handle_commands(token, chat, cfg):
             send_telegram_text(token, chat_id,
                                f"Auto-approve join requests: {'ON' if on else 'OFF'}")
         elif cmd == "/pending":
-            pend = [j for j in joins if j["status"] == "pending"][-15:]
+            recent = joins[-15:]
             send_telegram_text(token, chat_id,
-                ("Pending join requests:\n" +
-                 "\n".join(f"{j['uid']} {j['name']}" for j in pend)) if pend
-                else "No pending join requests.")
+                ("Recent signal requests (user_id name — status):\n" +
+                 "\n".join(f"{j['uid']} {j['name']} — {j['status']}" for j in recent)) if recent
+                else "No signal requests recorded yet.")
         elif cmd in ("/approve", "/decline"):
             if not args:
                 send_telegram_text(token, chat_id, f"Usage: {cmd} <user_id>")
