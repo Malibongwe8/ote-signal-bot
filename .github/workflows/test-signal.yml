@@ -36,7 +36,13 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+          TELEGRAM_ADMIN: ${{ secrets.TELEGRAM_ADMIN }}
+          TELEGRAM_AUTOJOIN: "0"
         run: |
+          # Pick up any new registrations (a group that just sent /start, the
+          # bot being re-added, or an approved join request) before broadcasting.
+          python signal_scanner.py --commands \
+            --telegram-token "$TG_TOKEN" --telegram-chat "$TG_CHAT" || true
           python signal_scanner.py --test --broadcast \
             --telegram-token "$TG_TOKEN" \
             --telegram-chat "$TG_CHAT"

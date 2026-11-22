@@ -903,8 +903,12 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False):
         subs = subscribers(state)
         print(f"=== TEST BROADCAST -> {len(chats)} recipient(s) ===")
         for c in chats:
-            tag = subs.get(c, {}).get("name", "owner chat" if c == str(tg_chat) else "")
-            print(f"  {c}  {tag}")
+            tag = subs.get(c, {}).get("name", "") or "owner chat"
+            res = (_tg_call(tg_token, "getChat", chat_id=c).get("result") or {})
+            kind = res.get("type", "")
+            title = (res.get("title") or res.get("username")
+                     or res.get("first_name", ""))
+            print(f"  {c}  [{kind}] {tag} {title}")
         print()
     else:
         chats = [tg_chat] if tg_chat else []
@@ -1029,7 +1033,11 @@ def main():
         symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
         timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip() in TF_CONFIG]
         handle_commands(args.telegram_token, args.telegram_chat,
-                        {"symbols": symbols, "timeframes": timeframes, "rr": args.rr})
+                        {"symbols": symbols, "timeframes": timeframes, "rr": args.rr,
+                         "admins": [x.strip() for x in
+                                    os.environ.get("TELEGRAM_ADMIN", "").split(",")
+                                    if x.strip()],
+                         "autojoin": os.environ.get("TELEGRAM_AUTOJOIN", "1") != "0"})
         return
 
     if args.check_deriv:
