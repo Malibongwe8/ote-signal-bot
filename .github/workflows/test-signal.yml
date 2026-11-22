@@ -1,7 +1,9 @@
 name: Send Test Signal
 
-# Manual trigger: sends a sample signal (including the 15m support/resistance
-# chart) to the configured Telegram chat, exactly how live alerts look.
+# Manual trigger: sends a sample signal (including the support/resistance
+# chart) to the configured Telegram chat and to every subscriber (users,
+# groups, channels) restored from the scanner state, exactly how live
+# alerts look.
 on:
   workflow_dispatch: {}
 
@@ -18,6 +20,15 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Restore the scanner state so the test knows who the subscribers are.
+      - name: Restore scanner state
+        uses: actions/cache/restore@v4
+        with:
+          path: scanner_state.json
+          key: scanner-state-test
+          restore-keys: |
+            scanner-state-
+
       - name: Install dependencies
         run: pip install -q -r requirements.txt
 
@@ -26,6 +37,6 @@ jobs:
           TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
         run: |
-          python signal_scanner.py --test \
+          python signal_scanner.py --test --broadcast \
             --telegram-token "$TG_TOKEN" \
             --telegram-chat "$TG_CHAT"

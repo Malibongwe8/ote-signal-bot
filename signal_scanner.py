@@ -890,10 +890,24 @@ def _sample_from_data(df, symbol, tf, df_sr=None):
     }
 
 
-def run_test(tg_token, tg_chat, webhook):
+def run_test(tg_token, tg_chat, webhook, broadcast=False):
     """Send realistic sample alerts (with the swing high/low + OTE chart) through
     the real delivery path so the user sees exactly how signals look. One BUY and
-    one SELL are sent when available, so both SL/TP rule orientations are shown."""
+    one SELL are sent when available, so both SL/TP rule orientations are shown.
+
+    With `broadcast=True` the sample is delivered to every subscriber (users,
+    groups and channels) plus the owner chat, so everyone can confirm delivery."""
+    if broadcast:
+        state = load_state()
+        chats = broadcast_chats(state, tg_chat)
+        subs = subscribers(state)
+        print(f"=== TEST BROADCAST -> {len(chats)} recipient(s) ===")
+        for c in chats:
+            tag = subs.get(c, {}).get("name", "owner chat" if c == str(tg_chat) else "")
+            print(f"  {c}  {tag}")
+        print()
+    else:
+        chats = [tg_chat] if tg_chat else []
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
     candidates = [("EURUSD=X", "5m"), ("GBPUSD=X", "5m"), ("BTC-USD", "15m"),
                   ("GBPUSD=X", "30m"), ("EURUSD=X", "1h"), ("ETH-USD", "15m"),
@@ -913,17 +927,20 @@ def run_test(tg_token, tg_chat, webhook):
         except Exception as e:
             print("  (test fetch failed:", e, ")")
 
+    directions = [d for d in ("long", "short") if d in picked]
+    if broadcast:
+        directions = directions[:1]   # one sample when broadcasting, avoid spam
     sent = 0
-    for direction in ("long", "short"):
-        if direction not in picked:
-            continue
+    for direction in directions:
         df_ltf, df_sr, sig = picked[direction]
         print("-" * 44)
         print(_format(sig))
         print("-" * 44 + "\n")
-        if tg_token and tg_chat:
-            send_telegram_photo(sig, df_ltf, tg_token, tg_chat, df_sr=df_sr)
-            sent += 1
+        if tg_token:
+            for c in chats:
+                if c:
+                    send_telegram_photo(sig, df_ltf, tg_token, c, df_sr=df_sr)
+                    sent += 1
 
     if not picked:
         now = datetime.now(timezone.utc).isoformat()
@@ -933,13 +950,15 @@ def run_test(tg_token, tg_chat, webhook):
                "htf_bias": "bearish", "confluence": ["FVG", "Sweep(BSL)"],
                "detected_at": now}
         print(_format(sig) + "\n")
-        if tg_token and tg_chat:
-            send_telegram(sig, tg_token, tg_chat)
-            sent = 1
+        if tg_token:
+            for c in chats:
+                if c:
+                    send_telegram(sig, tg_token, c)
+                    sent += 1
 
-    if tg_token and tg_chat:
-        print(f"Sent {sent} test signal(s) to Telegram "
-              "(each includes the main chart + the S/R map).")
+    if tg_token and chats:
+        print(f"Sent {sent} message(s) to {len(chats)} chat(s): "
+              + ", ".join(str(c) for c in chats))
     else:
         print("No Telegram token configured -> PREVIEW ONLY, nothing was sent.")
 
@@ -989,6 +1008,9 @@ def main():
                     help="seconds between successor re-dispatches in --loop mode")
     ap.add_argument("--test", action="store_true",
                     help="preview how signals are formatted (no real scan)")
+    ap.add_argument("--broadcast", action="store_true",
+                    help="with --test: send the sample to every subscriber "
+                         "(owner chat, users, groups, channels)")
     ap.add_argument("--commands", action="store_true",
                     help="poll Telegram for bot commands once and exit")
     ap.add_argument("--check-deriv", action="store_true",
@@ -999,7 +1021,8 @@ def main():
     args = ap.parse_args()
 
     if args.test:
-        run_test(args.telegram_token, args.telegram_chat, args.webhook)
+        run_test(args.telegram_token, args.telegram_chat, args.webhook,
+                 broadcast=args.broadcast)
         return
 
     if args.commands:
