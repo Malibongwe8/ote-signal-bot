@@ -132,6 +132,10 @@ def main():
                         help="min PD arrays inside OTE")
     parser.add_argument("--strict", action="store_true",
                         help="require a candlestick pattern AND an ICT signal")
+    parser.add_argument("--direction-mode", choices=["retest", "bias"],
+                        default="retest",
+                        help="'retest' (default): last S/R retest sets direction; "
+                             "'bias': legacy HTF bias + structure rule")
     args = parser.parse_args()
 
     df_ltf, df_htf = fetch_data(args.symbol, args.ltf, args.htf, args.period)
@@ -145,6 +149,7 @@ def main():
         atr_mult_stop=1.5,
         min_confluence=args.min_confluence,
         strict=args.strict,
+        direction_mode=args.direction_mode,
     )
     stats = summarize(trades)
     print_report(stats, trades, args.symbol, args.rr)

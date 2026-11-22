@@ -414,7 +414,8 @@ def run_strategy(df_ltf: pd.DataFrame, df_htf: pd.DataFrame,
                  rr_ratio: float = 2.0,
                  atr_mult_stop: float = 1.5,
                  min_confluence: int = 2,
-                 strict: bool = False) -> List[Trade]:
+                 strict: bool = False,
+                 direction_mode: str = "retest") -> List[Trade]:
     """
     Run the OTE+SMC strategy.
 
@@ -423,6 +424,9 @@ def run_strategy(df_ltf: pd.DataFrame, df_htf: pd.DataFrame,
     rr_ratio: reward-to-risk target multiple
     atr_mult_stop: stop loss distance in ATR units
     min_confluence: number of PD arrays required inside OTE to take the trade
+    direction_mode: "retest" (default) sets direction from the last support /
+                    resistance retest (support -> long, resistance -> short);
+                    "bias" is the legacy rule (HTF bias + LTF structure).
     """
     trades: List[Trade] = []
     if len(df_ltf) < 60 or len(df_htf) < 60:
@@ -494,20 +498,35 @@ def run_strategy(df_ltf: pd.DataFrame, df_htf: pd.DataFrame,
         if not in_killzone(dates[i]):
             continue
 
-        # Determine direction from HTF bias (per-bar, no lookahead)
-        b = bias_ltf.iloc[i]
-        direction = None
-        if b == "bullish":
-            direction = "long"
-        elif b == "bearish":
-            direction = "short"
+        # Determine direction
+        if direction_mode == "retest":
+            # Last retest of a support/resistance level decides the direction:
+            # support -> long, resistance -> short. Overrides the HTF bias.
+            # Uses only bars up to i (no lookahead), same 150-bar window as the
+            # signal chart.
+            win = df_ltf.iloc[max(0, i - (SR_MIN_BARS + 10)):i + 1]
+            _, _lvl, _tol, retest = sr_chart_data(win)
+            if retest:
+                direction = "long" if retest["kind"] == "support" else "short"
+            else:
+                b = bias_ltf.iloc[i]
+                direction = ("long" if b == "bullish"
+                             else "short" if b == "bearish" else None)
+                if direction is None:
+                    continue
         else:
-            continue
-
-        # Multi-timeframe agreement: the LTF's own structure must trend the same
-        # way as the bias, so we stop buying into a falling chart (clash signals).
-        if not ltf_structure_agrees(swing_highs, swing_lows, i, direction):
-            continue
+            # Legacy: direction from HTF bias (per-bar, no lookahead), gated by
+            # LTF structure agreement so we stop buying into a falling chart.
+            b = bias_ltf.iloc[i]
+            direction = None
+            if b == "bullish":
+                direction = "long"
+            elif b == "bearish":
+                direction = "short"
+            else:
+                continue
+            if not ltf_structure_agrees(swing_highs, swing_lows, i, direction):
+                continue
 
         # Find the most recent completed swing to draw the fib
         if direction == "long":
