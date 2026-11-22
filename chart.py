@@ -140,7 +140,7 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
 
 
 # --------------------------------------------------------------------------- #
-# Secondary chart: Support / Resistance map (15m & 30m)
+# Secondary chart: Support / Resistance map (15m only)
 # --------------------------------------------------------------------------- #
 RES_C = "#ef5350"     # resistance = red
 SUP_C = "#26a69a"     # support = green
@@ -179,28 +179,6 @@ def render_sr_chart(df: pd.DataFrame, signal: dict, out_path: str,
         ax.text(x_lab, price, f"  {tag} {price:.5g} ({lv['touches']})",
                 color=color, va="center", ha="left", fontsize=8,
                 fontweight="bold")
-
-    # --- Entry / SL / TP levels (so the S/R map also carries the trade plan) ---
-    entry = signal.get("entry")
-    stop = signal.get("stop")
-    target = signal.get("target")
-    tp1 = signal.get("tp1")
-    if entry is not None:
-        ax.axhline(entry, color=ENTRY_C, lw=1.4, ls="--", zorder=5)
-        ax.text(x_lab, entry, f"  Entry {entry:.5g}", color=ENTRY_C,
-                va="center", ha="left", fontsize=8, fontweight="bold")
-    if target is not None:
-        ax.axhline(target, color=TP_C, lw=1.4, ls="-", zorder=5)
-        ax.text(x_lab, target, f"  TP2 {target:.5g}", color=TP_C,
-                va="center", ha="left", fontsize=8, fontweight="bold")
-    if tp1 is not None:
-        ax.axhline(tp1, color=TP_C, lw=1.0, ls="-.", alpha=0.8, zorder=5)
-        ax.text(x_lab, tp1, f"  TP1 {tp1:.5g}", color=TP_C, alpha=0.85,
-                va="center", ha="left", fontsize=8)
-    if stop is not None:
-        ax.axhline(stop, color=SL_C, lw=1.4, ls="-", zorder=5)
-        ax.text(x_lab, stop, f"  SL {stop:.5g}", color=SL_C,
-                va="center", ha="left", fontsize=8, fontweight="bold")
 
     # --- Last retest before the signal ---
     if retest is not None:

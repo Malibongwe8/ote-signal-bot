@@ -340,7 +340,7 @@ def _post_photo(path, caption, token, chat):
 
 def send_telegram_photo(signal, df_ltf, token, chat):
     """Render a TradingView-style chart and send it with the signal as caption.
-    For 15m and 30m signals, a secondary support/resistance chart is sent too."""
+    For 15m signals, a secondary support/resistance chart is sent afterwards."""
     try:
         import tempfile, os as _os
         from chart import render_chart
@@ -348,8 +348,8 @@ def send_telegram_photo(signal, df_ltf, token, chat):
                              f"sig_{signal.get('symbol','x')}_{signal.get('timeframe','')}.png")
         render_chart(df_ltf, signal, path)
         _post_photo(path, _format(signal), token, chat)
-        # Secondary image: support/resistance map — 15m and 30m timeframes.
-        if str(signal.get("timeframe")) in ("15m", "30m"):
+        # Secondary image: support/resistance map — 15m timeframe only.
+        if str(signal.get("timeframe")) == "15m":
             send_telegram_sr_photo(signal, df_ltf, token, chat)
     except Exception as e:
         print(f"  (telegram photo failed: {e})", file=sys.stderr)
@@ -357,8 +357,8 @@ def send_telegram_photo(signal, df_ltf, token, chat):
 
 def send_telegram_sr_photo(signal, df_ltf, token, chat):
     """Secondary image: candlesticks with resistance (red) / support (green)
-    levels highlighted over at least 150 candles, the last retest before the
-    signal, and the Entry / SL / TP levels. Sent for 15m and 30m signals."""
+    levels highlighted over at least 150 candles, plus the last retest before
+    the signal. Sent only for 15m signals."""
     try:
         import tempfile, os as _os
         from chart import render_sr_chart
@@ -371,15 +371,9 @@ def send_telegram_sr_photo(signal, df_ltf, token, chat):
         retest_txt = (f"\nLast retest before signal: {retest['kind'].upper()} "
                       f"@ {retest['price']:.5g}" if retest else
                       "\nLast retest before signal: none found")
-        entry, stop = signal.get("entry"), signal.get("stop")
-        target, tp1 = signal.get("target"), signal.get("tp1")
-        lvl_txt = ""
-        if entry is not None and stop is not None and target is not None:
-            mids = f" | TP1 {tp1:.5g}" if tp1 is not None else ""
-            lvl_txt = f"\nEntry {entry:.5g} | SL {stop:.5g}{mids} | TP2 {target:.5g}"
         caption = (f"S/R MAP [{signal.get('timeframe')}] {signal.get('symbol')} "
                    f"{signal.get('direction','').upper()}"
-                   f"\nGreen = support | Red = resistance{retest_txt}{lvl_txt}")
+                   f"\nGreen = support | Red = resistance{retest_txt}")
         _post_photo(path, caption, token, chat)
     except Exception as e:
         print(f"  (telegram S/R photo failed: {e})", file=sys.stderr)
@@ -728,35 +722,36 @@ def _sample_from_data(df, symbol, tf):
 
 
 def run_test(tg_token, tg_chat, webhook):
-    """Send realistic sample alerts (swing high/low + OTE chart, plus the S/R map
-    for 15m/30m) through the real delivery path so the user sees exactly how a
-    signal will look on each timeframe."""
+    """Send a realistic sample alert (with the swing high/low + OTE chart) through
+    the real delivery path so the user sees exactly how a signal will look."""
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
-    sent = 0
-    for tf in ("15m", "30m"):
-        df_ltf, sig = None, None
-        for symbol in ("GBPUSD=X", "EURUSD=X", "USDJPY=X", "AUDUSD=X", "BTC-USD"):
-            try:
-                htf, period = TF_CONFIG[tf]
-                d, _ = fetch_recent(symbol, tf, htf, period)
-                s = _sample_from_data(d, symbol, tf) if len(d) > 80 else None
-                if s:
-                    df_ltf, sig = d, s
-                    break
-            except Exception as e:
-                print("  (test fetch failed:", e, ")")
-        if sig is None:
-            print(f"  (no sample available for {tf})\n")
-            continue
-        print("-" * 44)
-        print(_format(sig))
-        print("-" * 44 + "\n")
-        if tg_token and tg_chat:
-            send_telegram_photo(sig, df_ltf, tg_token, tg_chat)
-            sent += 1
+    df_ltf, sig = None, None
+    for symbol, tf in [("GBPUSD=X", "15m"), ("BTC-USD", "15m"), ("EURUSD=X", "1h")]:
+        try:
+            htf, period = TF_CONFIG[tf]
+            d, _ = fetch_recent(symbol, tf, htf, period)
+            s = _sample_from_data(d, symbol, tf) if len(d) > 80 else None
+            if s:
+                df_ltf, sig = d, s
+                break
+        except Exception as e:
+            print("  (test fetch failed:", e, ")")
+    if sig is None:
+        now = datetime.now(timezone.utc).isoformat()
+        sig = {"type": "ENTRY", "symbol": "BTC-USD", "timeframe": "15m",
+               "direction": "short", "bar_time": now, "entry": 81250.5,
+               "stop": 81940.0, "tp1": 80561.0, "target": 79871.5, "rr": 2.0,
+               "htf_bias": "bearish", "confluence": ["FVG", "Sweep(BSL)"],
+               "detected_at": now}
+    print("-" * 44)
+    print(_format(sig))
+    print("-" * 44 + "\n")
     if tg_token and tg_chat:
-        print(f"Sent {sent} test signal(s) to Telegram "
-              f"(main chart + S/R map for 15m/30m).")
+        if df_ltf is not None:
+            send_telegram_photo(sig, df_ltf, tg_token, tg_chat)
+        else:
+            send_telegram(sig, tg_token, tg_chat)
+        print("Sent test signal to Telegram (chart includes swing high/low + OTE zone).")
     else:
         print("No Telegram token configured -> PREVIEW ONLY, nothing was sent.")
 
