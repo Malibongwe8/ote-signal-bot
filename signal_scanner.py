@@ -1,7 +1,7 @@
 """
 Multi-timeframe live signal scanner for the OTE + SMC strategy.
 ================================================================
-Scans 5m, 15m, 30m and 1h timeframes, runs the OTE+SMC strategy on each,
+Scans 15m, 30m and 1h timeframes, runs the OTE+SMC strategy on each,
 and emits ENTRY / EXIT signals. It NEVER stops after wins.
 
 Delivery:
@@ -940,10 +940,9 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False, extra_chats=()):
     else:
         chats = [tg_chat] if tg_chat else []
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
-    candidates = [("EURUSD=X", "5m"), ("GBPUSD=X", "5m"), ("BTC-USD", "15m"),
-                  ("GBPUSD=X", "30m"), ("EURUSD=X", "1h"), ("ETH-USD", "15m"),
-                  ("USDCHF=X", "1h"), ("NZDUSD=X", "15m"), ("^N225", "15m"),
-                  ("^FTSE", "15m")]
+    candidates = [("BTC-USD", "15m"), ("GBPUSD=X", "30m"), ("EURUSD=X", "1h"),
+                  ("ETH-USD", "15m"), ("USDCHF=X", "1h"), ("NZDUSD=X", "15m"),
+                  ("^N225", "15m"), ("^FTSE", "15m")]
     picked = {}  # direction -> (df_ltf, df_sr, sig)
     for symbol, tf in candidates:
         if "long" in picked and "short" in picked:
@@ -1022,7 +1021,7 @@ def _dispatch_successor():
 def main():
     ap = argparse.ArgumentParser(description="Multi-TF OTE+SMC signal scanner")
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
-    ap.add_argument("--timeframes", default="5m,15m,30m,1h")
+    ap.add_argument("--timeframes", default="15m,30m,1h")
     ap.add_argument("--rr", type=float, default=2.0)
     ap.add_argument("--min-confluence", type=int, default=2)
     ap.add_argument("--strict", action="store_true",

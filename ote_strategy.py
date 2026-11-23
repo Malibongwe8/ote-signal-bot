@@ -327,7 +327,7 @@ def ltf_structure_agrees(swing_highs, swing_lows, i: int, direction: str,
 
 def build_levels(direction: str, entry: float, atr: float, swing_low: float,
                  swing_high: float, rr_ratio: float = 2.0, buffer_atr: float = 0.35,
-                 max_risk_atr: float = 3.5):
+                 max_risk_atr: float = 3.5, risk_mult: float = 2.0):
     """
     Dynamic stop with two targets (shared by the scanner and the backtest).
 
@@ -338,13 +338,16 @@ def build_levels(direction: str, entry: float, atr: float, swing_low: float,
       TP2 : the opposing structural extreme of the leg, and never less than
             rr_ratio * R ("a little more" than the old fixed target).
 
+    risk_mult widens both the stop and the targets: every distance (SL, TP1,
+    TP2) is scaled by it, so SL and TP are each twice as far by default.
+
     Returns (stop, tp1, tp2, risk) or None if the geometry is invalid.
     """
     if atr <= 0:
         return None
     if direction == "long":
         stop = swing_low - buffer_atr * atr
-        risk = min(entry - stop, max_risk_atr * atr)
+        risk = min(entry - stop, max_risk_atr * atr) * risk_mult
         if risk <= 0:
             return None
         stop = entry - risk
@@ -352,7 +355,7 @@ def build_levels(direction: str, entry: float, atr: float, swing_low: float,
         tp2 = max(swing_high, entry + rr_ratio * risk)
     else:
         stop = swing_high + buffer_atr * atr
-        risk = min(stop - entry, max_risk_atr * atr)
+        risk = min(stop - entry, max_risk_atr * atr) * risk_mult
         if risk <= 0:
             return None
         stop = entry + risk
