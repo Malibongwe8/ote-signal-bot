@@ -1,0 +1,56 @@
+name: Filter Comparison Study
+
+# Manual trigger: replays the reversal model at min-confluence 2 over a longer
+# window and compares win rate + expectancy (R) across candidate filters —
+# trend direction, HTF-bias alignment, trendline break, component presence,
+# sweep side/position, session and the best 2-way combinations — then sends
+# the comparison image to Telegram.
+on:
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Lookback window (e.g. 30d, 45d)"
+        default: "30d"
+      step:
+        description: "Bar stride (higher = faster, coarser)"
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  filter-study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt matplotlib
+
+      - name: Run filter comparison and send to Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          python filter_study.py \
+            --symbols "BTC-USD,ETH-USD,EURUSD=X,GBPUSD=X,USDJPY=X,USDCHF=X,AUDUSD=X,NZDUSD=X,USDCAD=X,EURJPY=X,GBPJPY=X,GC=F" \
+            --timeframes 5m \
+            --period "${{ github.event.inputs.period || '30d' }}" \
+            --min-confluence 2 \
+            --step "${{ github.event.inputs.step || '2' }}" \
+            --out filter_study.png \
+            --telegram-token "$TG_TOKEN" \
+            --telegram-chat "$TG_CHAT,8956589502,7114036542,6888507801,-1004445723425"
+
+      - name: Upload filter study image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: filter-study
+          path: filter_study.png
+          if-no-files-found: ignore
