@@ -1,7 +1,7 @@
 """
 Live 5m signal scanner for the reversal model.
 ==============================================
-Scans crypto (24/7) plus FX, gold and indices (in killzones) on the 5m
+Scans BTCUSD + ETHUSD (24/7) plus FX pairs and gold (in killzones) on the 5m
 timeframe, running the reversal model on each and emitting ENTRY / EXIT signals:
 
     liquidity sweep -> inverse fair value gap -> break of trendline -> target key levels
@@ -90,21 +90,19 @@ def acquire_lock() -> bool:
                     os.remove(LOCK_FILE))
     return True
 
-# Default instruments: crypto, FX, gold and indices.
-# Crypto trades 24/7; FX/gold/indices are only scanned inside killzones.
+# Default instruments: BTCUSD + ETHUSD, the FX pairs, and gold (XAUUSD).
+# Crypto trades 24/7; FX/gold are only scanned inside killzones.
 DEFAULT_SYMBOLS = [
-    # Crypto (incl. the ETH pairs)
-    "BTC-USD", "ETH-USD", "ETH-BTC", "ETH-EUR", "ETH-GBP", "SOL-USD",
-    "XRP-USD", "BNB-USD", "ADA-USD", "DOGE-USD", "LTC-USD", "AVAX-USD",
-    "DOT-USD", "LINK-USD", "TRX-USD", "BCH-USD", "XLM-USD", "ATOM-USD",
-    # FX majors
+    # Crypto
+    "BTC-USD", "ETH-USD",
+    # FX pairs
     "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X", "NZDUSD=X",
-    "USDCAD=X",
-    # Gold
+    "USDCAD=X", "EURGBP=X", "EURJPY=X", "GBPJPY=X", "EURAUD=X", "EURCAD=X",
+    "EURCHF=X", "GBPAUD=X", "GBPCAD=X", "GBPCHF=X", "AUDJPY=X", "CADJPY=X",
+    "CHFJPY=X", "NZDJPY=X", "AUDCAD=X", "AUDCHF=X", "AUDNZD=X", "NZDCAD=X",
+    "NZDCHF=X", "CADCHF=X",
+    # Gold (XAUUSD)
     "GC=F",
-    # Equity / regional indices
-    "^GSPC", "^NDX", "^DJI", "^RUT", "^GDAXI", "^FTSE", "^N225",
-    "^HSI", "^AXJO", "^FCHI", "^STOXX50E", "^IBEX", "^KS11",
 ]
 
 # timeframe -> (higher-timeframe for bias, yfinance max period allowed)
