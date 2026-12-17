@@ -972,7 +972,10 @@ def _sample_from_data(df, symbol, tf, df_sr=None):
         ifvg = inverse_fvg(df, fvgs, i, direction)
         tl = trendline_break(df, sh, sl, i, direction, atr=atr)
         parts = [p for p in (sweep, ifvg, tl) if p is not None]
-        if best is None or len(parts) > best[0]:
+        # Prefer the direction that also has a trendline break, so the preview
+        # always demonstrates the drawn trendline.
+        if (best is None or len(parts) > best[0]
+                or (len(parts) == best[0] and tl is not None and best[4] is None)):
             best = (len(parts), direction, sweep, ifvg, tl)
     _n, direction, sweep, ifvg, tl = best
     if direction == "long":
@@ -1051,8 +1054,14 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False, extra_chats=()):
             d, d_htf = fetch_recent(symbol, tf, htf, period)
             src = d_htf if sr_source_tf(tf) != tf else d
             s = _sample_from_data(d, symbol, tf, src) if len(d) > 80 else None
-            if s and s["direction"] not in picked:
-                picked[s["direction"]] = (d, src, s)
+            if not s:
+                continue
+            sd = s["direction"]
+            cur = picked.get(sd)
+            # Prefer a sample that actually shows a trendline break so the
+            # preview always demonstrates the drawn trendline.
+            if cur is None or (s.get("trendline") and not cur[2].get("trendline")):
+                picked[sd] = (d, src, s)
         except Exception as e:
             print("  (test fetch failed:", e, ")")
 
