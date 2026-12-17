@@ -177,9 +177,9 @@ def fetch_recent(symbol: str, ltf: str, htf: str, period: str):
     if symbol in DERIV_SYMBOLS:
         return fetch_deriv(symbol, ltf, htf)
     df_ltf = yf.download(symbol, period=period, interval=ltf, progress=False,
-                         auto_adjust=True)
+                         auto_adjust=True, timeout=15)
     df_htf = yf.download(symbol, period=period, interval=htf, progress=False,
-                         auto_adjust=True)
+                         auto_adjust=True, timeout=15)
     for df in (df_ltf, df_htf):
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
@@ -841,16 +841,20 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
     # Deliver every signal to the configured chat(s) plus every active subscriber.
     chats = broadcast_chats(state, tg_chat, extra_chats)
 
+    fetched = emitted = 0
     for symbol in symbols:
         for tf in timeframes:
             htf, period = TF_CONFIG[tf]
             try:
                 df_ltf, df_htf = fetch_recent(symbol, tf, htf, period)
             except Exception as e:
-                print(f"  (fetch failed {symbol} {tf}: {e})", file=sys.stderr)
+                print(f"  (fetch failed {symbol} {tf}: {e})", file=sys.stderr, flush=True)
                 continue
             if len(df_ltf) < 60 or len(df_htf) < 60:
+                print(f"  (no data {symbol} {tf}: ltf={len(df_ltf)} htf={len(df_htf)})",
+                      flush=True)
                 continue
+            fetched += 1
 
             key = f"{symbol}|{tf}"
             pos = open_positions.get(key)
@@ -859,8 +863,9 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 if exit_sig:
                     if not muted:
                         emit(exit_sig, webhook, tg_token, chats, df_ltf=df_ltf)
+                        emitted += 1
                     else:
-                        print(f"[muted] {_format(exit_sig).splitlines()[0]}")
+                        print(f"[muted] {_format(exit_sig).splitlines()[0]}", flush=True)
                     if exit_sig["type"] == "EXIT":
                         open_positions.pop(key, None)
                     else:                       # TP1 partial -> keep running to TP2
@@ -876,11 +881,15 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
                 if k not in seen:
                     if not muted:
                         emit(sig, webhook, tg_token, chats, df_ltf=df_ltf)
+                        emitted += 1
                     else:
-                        print(f"[muted] {_format(sig).splitlines()[0]}")
+                        print(f"[muted] {_format(sig).splitlines()[0]}", flush=True)
                     seen.add(k)
                     open_positions[key] = sig
 
+    print(f"[scan] {len(symbols) * len(timeframes)} symbol/tf | {fetched} with data | "
+          f"{emitted} new signal(s) | {len(broadcast_chats(state, tg_chat, extra_chats))} "
+          f"recipient(s)" + (" | MUTED" if muted else ""), flush=True)
     state["open_positions"] = open_positions
     state["seen_entries"] = list(seen)[-500:]
     state["last_scan"] = datetime.now(timezone.utc).isoformat()
@@ -1066,6 +1075,13 @@ def _dispatch_successor():
 
 
 def main():
+    # Line-buffer output so progress shows up in CI logs in real time instead of
+    # sitting in an 8 KB block buffer until the run ends.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="Multi-TF OTE+SMC signal scanner")
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
     ap.add_argument("--timeframes", default="5m")
