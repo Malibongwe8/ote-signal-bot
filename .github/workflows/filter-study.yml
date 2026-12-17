@@ -38,7 +38,7 @@ jobs:
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
         run: |
           python filter_study.py \
-            --symbols "BTC-USD,ETH-USD,EURUSD=X,GBPUSD=X,USDJPY=X,USDCHF=X,AUDUSD=X,NZDUSD=X,USDCAD=X,EURJPY=X,GBPJPY=X,GC=F" \
+            --symbols "BTC-USD,ETH-USD,EURUSD=X,GBPUSD=X,USDJPY=X,USDCHF=X,AUDUSD=X,NZDUSD=X,USDCAD=X,EURJPY=X,GBPJPY=X,GC=F,^DJI,^GSPC,^NDX,^RUT,^FTSE,^GDAXI,^FCHI,^STOXX50E,^N225,^AXJO,^HSI,^IBEX,^SSMI,^AEX,FTSEMIB.MI" \
             --timeframes 5m \
             --period "${{ github.event.inputs.period || '30d' }}" \
             --min-confluence 2 \

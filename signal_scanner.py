@@ -64,6 +64,11 @@ SYMBOL_LABELS = {
     "DOT-USD": "DOTUSD", "LINK-USD": "LINKUSD", "TRX-USD": "TRXUSD",
     "BCH-USD": "BCHUSD", "XLM-USD": "XLMUSD", "ATOM-USD": "ATOMUSD",
     "GC=F": "XAUUSD",
+    # Exness indices (Yahoo ticker -> Exness symbol name)
+    "^DJI": "US30", "^GSPC": "US500", "^NDX": "USTEC", "^RUT": "US2000",
+    "^FTSE": "UK100", "^GDAXI": "DE40", "^FCHI": "FRA40", "^STOXX50E": "EU50",
+    "^N225": "JP225", "^AXJO": "AUS200", "^HSI": "HK50", "^IBEX": "ES35",
+    "^SSMI": "SWI20", "^AEX": "NL25", "FTSEMIB.MI": "IT40",
 }
 
 
@@ -90,8 +95,9 @@ def acquire_lock() -> bool:
                     os.remove(LOCK_FILE))
     return True
 
-# Default instruments: BTCUSD + ETHUSD, the FX pairs, and gold (XAUUSD).
-# Crypto trades 24/7; FX/gold are only scanned inside killzones.
+# Default instruments: BTCUSD + ETHUSD, the FX pairs, gold (XAUUSD) and the
+# Exness index CFDs. Crypto trades 24/7; FX/gold/indices are only scanned
+# inside killzones.
 DEFAULT_SYMBOLS = [
     # Crypto
     "BTC-USD", "ETH-USD",
@@ -103,6 +109,11 @@ DEFAULT_SYMBOLS = [
     "NZDCHF=X", "CADCHF=X",
     # Gold (XAUUSD)
     "GC=F",
+    # Exness indices (US / EU / Asia index CFDs)
+    "^DJI", "^GSPC", "^NDX", "^RUT",          # US30 / US500 / USTEC / US2000
+    "^FTSE", "^GDAXI", "^FCHI", "^STOXX50E",  # UK100 / DE40 / FRA40 / EU50
+    "^N225", "^AXJO", "^HSI",                 # JP225 / AUS200 / HK50
+    "^IBEX", "^SSMI", "^AEX", "FTSEMIB.MI",   # ES35 / SWI20 / NL25 / IT40
 ]
 
 # timeframe -> (higher-timeframe for bias, yfinance max period allowed)
