@@ -1,0 +1,60 @@
+name: Today's Results Report
+
+# Manual trigger: replays today's live 5m model, simulates the live exit rules,
+# and sends three Telegram images that explain why today's trades won or lost:
+#   1) condition breakdown (sweep position vs inverse FVG, component order)
+#   2) annotated charts of today's WINNERS
+#   3) annotated charts of today's LOSERS
+on:
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Lookback window (e.g. 3d, 5d)"
+        default: "3d"
+      step:
+        description: "Bar stride (higher = faster, coarser)"
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  today-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt matplotlib
+
+      - name: Run today's report and send to Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          python today_report.py \
+            --symbols "BTC-USD,ETH-USD,EURUSD=X,GBPUSD=X,USDJPY=X,USDCHF=X,AUDUSD=X,NZDUSD=X,USDCAD=X,EURGBP=X,EURJPY=X,GBPJPY=X,AUDJPY=X,CADJPY=X,CHFJPY=X,NZDJPY=X,GC=F" \
+            --timeframes 5m \
+            --period "${{ github.event.inputs.period || '3d' }}" \
+            --min-confluence 3 \
+            --step "${{ github.event.inputs.step || '2' }}" \
+            --n 6 \
+            --outdir . \
+            --telegram-token "$TG_TOKEN" \
+            --telegram-chat "$TG_CHAT,8956589502,7114036542,6888507801,-1004445723425"
+
+      - name: Upload report images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: today-report
+          path: |
+            today_summary.png
+            today_winners.png
+            today_losers.png
+          if-no-files-found: ignore
