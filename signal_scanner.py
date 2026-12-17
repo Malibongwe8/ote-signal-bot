@@ -1014,7 +1014,10 @@ def _sample_from_data(df, symbol, tf, df_sr=None):
                       if tl else None),
         "analysis": ["Sample setup: liquidity sweep -> inverse FVG -> "
                      "trendline break -> target key level"],
-        "confluence": ["Sweep", "Inverse FVG", "Trendline Break"],
+        "confluence": [p for p in (
+            "Sweep" if sweep else None,
+            "Inverse FVG" if ifvg else None,
+            "Trendline Break" if tl else None) if p],
         "detected_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -1047,7 +1050,10 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False, extra_chats=()):
                   ("GC=F", "15m"), ("^N225", "15m")]
     picked = {}  # direction -> (df_ltf, df_sr, sig)
     for symbol, tf in candidates:
-        if "long" in picked and "short" in picked:
+        # Stop early only once both directions are covered by samples that
+        # actually show a trendline break (so the preview demonstrates it).
+        if (len(picked) >= 2
+                and all(v[2].get("trendline") for v in picked.values())):
             break
         try:
             htf, period = TF_CONFIG[tf]

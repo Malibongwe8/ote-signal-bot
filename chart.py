@@ -189,9 +189,15 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
 
     direction = signal["direction"].upper()
     label = signal.get("label") or signal["symbol"]
-    has_model = any(signal.get(k) for k in ("trendline", "ifvg_top", "sweep_price"))
-    suffix = ("Liquidity Sweep + Inverse FVG + Trendline Break" if has_model
-              else "OTE+SMC setup")
+    # List only the model parts that are actually present (and drawn).
+    parts = []
+    if signal.get("sweep_price") is not None:
+        parts.append("Liquidity Sweep")
+    if signal.get("ifvg_top") is not None:
+        parts.append("Inverse FVG")
+    if signal.get("trendline"):
+        parts.append("Trendline Break")
+    suffix = " + ".join(parts) if parts else "OTE+SMC setup"
     title = (f"{label}  •  {signal.get('timeframe','')}  •  {direction}"
              f"   |   {suffix}")
     ax.set_title(title, color=TEXT, fontsize=12, fontweight="bold", loc="left", pad=10)
