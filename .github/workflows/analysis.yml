@@ -1,0 +1,53 @@
+name: Sequence Analysis
+
+# Manual trigger: replays the reversal model over recent 5m data, produces a
+# win-rate breakdown of the model's component sequences (sweep / inverse-FVG /
+# trendline break) and sends the explanation image to Telegram.
+on:
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Lookback window (e.g. 3d, 5d)"
+        default: "3d"
+      step:
+        description: "Bar stride (higher = faster, coarser)"
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt matplotlib
+
+      - name: Run sequence analysis and send to Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          python analyze_sequences.py \
+            --symbols "BTC-USD,ETH-USD,EURUSD=X,GBPUSD=X,USDJPY=X,USDCHF=X,AUDUSD=X,NZDUSD=X,USDCAD=X,EURJPY=X,GBPJPY=X,GC=F" \
+            --timeframes 5m \
+            --period "${{ github.event.inputs.period || '3d' }}" \
+            --step "${{ github.event.inputs.step || '2' }}" \
+            --telegram-token "$TG_TOKEN" \
+            --telegram-chat "$TG_CHAT,8956589502,7114036542,6888507801,-1004445723425" \
+            --out sequence_analysis.png
+
+      - name: Upload analysis image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sequence-analysis
+          path: sequence_analysis.png
+          if-no-files-found: ignore
