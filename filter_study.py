@@ -45,7 +45,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from signal_scanner import TF_CONFIG, _is_crypto, _label, find_new_signal, _post_photo
+from signal_scanner import (TF_CONFIG, _is_crypto, _label, find_new_signal,
+                            _post_photo, send_telegram_text)
 
 WINDOW = 400
 MIN_BARS = 60
@@ -371,38 +372,83 @@ def render(setups, out_path, period, ltf, today):
 
 
 def _fmt_table(title, data):
-    lines = [f"<b>{title}</b>"]
+    lines = [title]
     for k, v in sorted(data.items(), key=lambda kv: kv[1]["expR"], reverse=True):
         lines.append(f"  {k}: {v['win_rate']:.0f}% win, {v['expR']:+.2f}R "
                      f"({v['wins']}W/{v['losses']}L/{v['be']}BE, n={v['n']})")
     return lines
 
 
-def caption(stats_d, period, ltf, today):
+def _short_caption(stats_d, period):
+    """Concise caption for the photo (Telegram caps photo captions at 1024)."""
+    b, live = stats_d["base"], stats_d["live"]
+    tl, al, dr = stats_d["tl_break"], stats_d["align"], stats_d["by_dir"]
+
+    def pick(data, want):
+        return data.get(want, {"win_rate": 0.0, "expR": 0.0, "n": 0})
+
+    with_tl = pick(tl, "TL break")
+    no_tl = pick(tl, "no TL")
+    w_al = pick(al, "with HTF")
+    a_al = pick(al, "against HTF")
+    short = pick(dr, "short")
+    long_ = pick(dr, "long")
     lines = [
-        "<b>OTE Signal Bot — filter comparison (why your filter is missing edge)</b>",
-        f"5m model replayed at min-confluence 2 over {period} (killzones on).",
-        "R: WIN=+~2R, LOSS=-1R, BE=0R. Expectancy (R) is the real edge, not win rate.",
+        "OTE Signal Bot — filter comparison (why your filter is missing edge)",
+        f"5m replayed at min-confluence 2 over {period}. R: WIN=+~2R, LOSS=-1R, BE=0R.",
+        "Expectancy (R) is the real edge — not win rate.",
         "",
-        f"Baseline: {stats_d['base']['n']} | win {stats_d['base']['win_rate']:.1f}% "
-        f"| {stats_d['base']['expR']:+.2f}R",
-        f"Live 3/3: {stats_d['live']['n']} | win {stats_d['live']['win_rate']:.1f}% "
-        f"| {stats_d['live']['expR']:+.2f}R",
+        f"Baseline {b['n']}: win {b['win_rate']:.1f}% | {b['expR']:+.2f}R",
+        f"Live 3/3 (S+F+T) {live['n']}: win {live['win_rate']:.1f}% | {live['expR']:+.2f}R",
         "",
+        f"Trendline break — WITH: {with_tl['win_rate']:.1f}% {with_tl['expR']:+.2f}R "
+        f"(n={with_tl['n']})  vs  WITHOUT: {no_tl['win_rate']:.1f}% {no_tl['expR']:+.2f}R "
+        f"(n={no_tl['n']})",
+        f"Trend direction — short: {short['win_rate']:.1f}% {short['expR']:+.2f}R "
+        f"(n={short['n']})  vs  long: {long_['win_rate']:.1f}% {long_['expR']:+.2f}R "
+        f"(n={long_['n']})",
+        f"HTF alignment — with: {w_al['win_rate']:.1f}% {w_al['expR']:+.2f}R "
+        f"(n={w_al['n']})  vs  against: {a_al['win_rate']:.1f}% {a_al['expR']:+.2f}R "
+        f"(n={a_al['n']})",
+        "",
+        "Top edges (by expectancy):",
     ]
+    for k, v in stats_d["combos"][:4]:
+        lines.append(f"  • {k}: {v['win_rate']:.0f}% win, {v['expR']:+.2f}R (n={v['n']})")
+    lines += ["", "See the image; full tables follow in the next message.",
+              "Research only — not financial advice."]
+    return "\n".join(lines)[:1020]
+
+
+def details(stats_d):
+    """Full breakdown as plain text (sent as follow-up messages)."""
+    lines = ["OTE Signal Bot — filter comparison, full breakdown", ""]
     lines += _fmt_table("Trend direction", stats_d["by_dir"])
     lines += [""] + _fmt_table("HTF-bias alignment", stats_d["align"])
     lines += [""] + _fmt_table("Trendline broken?", stats_d["tl_break"])
     lines += [""] + _fmt_table("Component presence", stats_d["parts"])
+    lines += [""] + _fmt_table("Sweep side", stats_d["by_sweep"])
     lines += [""] + _fmt_table("Sweep vs inverse-FVG", stats_d["by_pos"])
     lines += [""] + _fmt_table("Session", stats_d["by_sess"])
-    lines += ["", "<b>Best 2-way filter combos by expectancy</b>"]
+    lines += [""] + _fmt_table("Component order", stats_d["by_order"])
+    lines += ["", "Best 2-way filter combos by expectancy"]
     for k, v in stats_d["combos"]:
         lines.append(f"  {k}: {v['win_rate']:.0f}% win, {v['expR']:+.2f}R "
                      f"({v['wins']}W/{v['losses']}L, n={v['n']})")
-    lines += ["", "See the attached comparison chart.",
-              "<i>Research only — not financial advice.</i>"]
     return "\n".join(lines)
+
+
+def _chunks(text, size=3500):
+    out, cur = [], ""
+    for ln in text.split("\n"):
+        if cur and len(cur) + len(ln) + 1 > size:
+            out.append(cur)
+            cur = ln
+        else:
+            cur = f"{cur}\n{ln}" if cur else ln
+    if cur:
+        out.append(cur)
+    return out
 
 
 def main():
@@ -432,14 +478,15 @@ def main():
         return
 
     stats_d = render(setups, args.out, args.period, tf, today)
-    print(caption(stats_d, args.period, tf, today)
-          .replace("<b>", "").replace("</b>", "").replace("<i>", "")
-          .replace("</i>", ""), flush=True)
+    print(details(stats_d), flush=True)
 
     if args.telegram_token and args.telegram_chat:
-        cap = caption(stats_d, args.period, tf, today)
+        cap = _short_caption(stats_d, args.period)
+        detail_chunks = _chunks(details(stats_d))
         for chat in [c.strip() for c in args.telegram_chat.split(",") if c.strip()]:
             _post_photo(args.out, cap, args.telegram_token, chat)
+            for chunk in detail_chunks:
+                send_telegram_text(args.telegram_token, chat, chunk)
             print(f"sent filter study to {chat}", flush=True)
 
 
