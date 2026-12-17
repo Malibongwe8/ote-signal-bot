@@ -20,6 +20,10 @@ DOWN = "#ef5350"     # bearish candle
 ENTRY_C = "#2962ff"  # entry line
 TP_C = "#26a69a"     # take profit
 SL_C = "#ef5350"     # stop loss
+IFVG_C = "#ff4d8d"   # inverse fair value gap zone (pink)
+IFVG_T = "#ff9ec4"   # inverse FVG label
+TL_C = "#ff9800"     # broken trendline (orange)
+SWEEP_C = "#e91e63"  # liquidity sweep marker
 
 
 def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
@@ -104,6 +108,53 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
         ax.scatter([(n - 1) - off_lo], [sl_p], marker="o", s=55,
                    facecolors="none", edgecolors=SW, linewidths=1.4, zorder=7)
 
+    # --- Reversal model overlays: inverse FVG zone, broken trendline, sweep ---
+    # Inverse FVG (flipped fair value gap): a shaded band extending to the right,
+    # like the reference chart.
+    it = signal.get("ifvg_top")
+    ib = signal.get("ifvg_bottom")
+    if it is not None and ib is not None and it != ib:
+        x0 = max(0.0, (n - 1) - (signal.get("ifvg_offset") or 0))
+        ax.add_patch(Rectangle((x0, min(it, ib)), max(1.0, n - x0), abs(it - ib),
+                               facecolor=IFVG_C, edgecolor=IFVG_C, alpha=0.22,
+                               zorder=1))
+        ax.text(x0 + 0.4, (it + ib) / 2, " Inverse FVG", color=IFVG_T,
+                fontsize=8, va="center", ha="left", zorder=6)
+
+    # Broken trendline: the descending resistance (long) / ascending support
+    # (short) line that the reversal broke.
+    tl = signal.get("trendline")
+    if tl:
+        slope = tl["slope"]
+        val_last = tl["value_at_last"]
+
+        def _tv(off):
+            return val_last - slope * off
+
+        brk = int(tl.get("break_offset", 0))
+        x_brk = (n - 1) - brk
+        x0 = max(0, (n - 1) - int(tl.get("start_offset", n - 1)))
+        ax.plot([x0, x_brk], [_tv((n - 1) - x0), _tv(brk)], color=TL_C, lw=1.6,
+                zorder=5)
+        xe = min(n - 1, x_brk + 8)          # short dotted projection past break
+        ax.plot([x_brk, xe], [_tv(brk), _tv(brk - (xe - x_brk))], color=TL_C,
+                lw=1.0, ls=":", alpha=0.7, zorder=5)
+        if 0 <= x_brk <= n - 1:
+            ax.scatter([x_brk], [_tv(brk)], marker="x", s=90, color=TL_C,
+                       linewidths=2, zorder=7)
+            ax.text(x_brk - 0.6, _tv(brk), "Trendline break  ", color=TL_C,
+                    fontsize=8, va="bottom", ha="right", zorder=7)
+
+    # Liquidity sweep marker (the extreme that was swept before the reversal).
+    sp = signal.get("sweep_price")
+    so = signal.get("sweep_offset")
+    if sp is not None and isinstance(so, int) and 0 <= so <= n - 1:
+        xs = (n - 1) - so
+        ax.scatter([xs], [sp], marker="x", s=110, color=SWEEP_C,
+                   linewidths=2.2, zorder=7)
+        ax.text(xs, sp, "  Sweep", color=SWEEP_C, fontsize=8, va="top",
+                ha="center", zorder=7)
+
     # --- Entry marker: sits on the entry price, which is the current price
     #     (the last candle's close), so entry and price line up exactly. ---
     ax.axvline(n - 1, color=ENTRY_C, lw=0.8, ls=":", alpha=0.6, zorder=1)
@@ -119,6 +170,8 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
     hi = max(entry, stop, target)
     if tp1 is not None:
         lo, hi = min(lo, tp1), max(hi, tp1)
+    if it is not None and ib is not None:
+        lo, hi = min(lo, it, ib), max(hi, it, ib)
     lo = min(lo, float(d["low"].min()))
     hi = max(hi, float(d["high"].max()))
     pad = (hi - lo) * 0.06 or 1e-9
@@ -135,16 +188,22 @@ def render_chart(df: pd.DataFrame, signal: dict, out_path: str, bars: int = 90):
     ax.set_xlim(-1, n + 6)
 
     direction = signal["direction"].upper()
-    title = (f"{signal['symbol']}  •  {signal.get('timeframe','')}  •  {direction}"
-             f"   |   OTE+SMC setup")
+    label = signal.get("label") or signal["symbol"]
+    has_model = any(signal.get(k) for k in ("trendline", "ifvg_top", "sweep_price"))
+    suffix = ("Liquidity Sweep + Inverse FVG + Trendline Break" if has_model
+              else "OTE+SMC setup")
+    title = (f"{label}  •  {signal.get('timeframe','')}  •  {direction}"
+             f"   |   {suffix}")
     ax.set_title(title, color=TEXT, fontsize=12, fontweight="bold", loc="left", pad=10)
 
     conf = "+".join(signal.get("confluence", []))
+    kl = signal.get("key_level")
     tp1s = f"   TP1 {tp1:.5g}" if tp1 is not None else ""
     sub = f"Entry {entry:.5g}   SL {stop:.5g}{tp1s}   TP2 {target:.5g}" + \
+          (f"   |   key level {kl:.5g}" if kl is not None else "") + \
           (f"   |   {conf}" if conf else "")
-    ax.text(0, 1.015, sub, transform=ax.transAxes, color="#787b86",
-            fontsize=9, ha="left")
+    ax.text(0.005, 0.985, sub, transform=ax.transAxes, color="#787b86",
+            fontsize=8.5, ha="left", va="top")
 
     fig.tight_layout()
     fig.savefig(out_path, facecolor=BG, bbox_inches="tight")

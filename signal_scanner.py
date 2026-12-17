@@ -1,12 +1,15 @@
 """
-Multi-timeframe live signal scanner for the OTE + SMC strategy.
-================================================================
-Scans 15m, 30m and 1h timeframes, runs the OTE+SMC strategy on each,
-and emits ENTRY / EXIT signals. It NEVER stops after wins.
+Live 5m signal scanner for the reversal model.
+==============================================
+Scans crypto (24/7) plus FX, gold and indices (in killzones) on the 5m
+timeframe, running the reversal model on each and emitting ENTRY / EXIT signals:
+
+    liquidity sweep -> inverse fair value gap -> break of trendline -> target key levels
 
 Delivery:
   - console + signals_log.jsonl (always)
   - Telegram via Bot API if --telegram-token and --telegram-chat are supplied
+    (chart image + entry/SL/TP + a step-by-step analysis caption)
   - generic JSON webhook via --webhook
 
 DISCLAIMER: Research / education only. NOT financial advice. No signal is
@@ -31,12 +34,41 @@ except ImportError:
 from ote_strategy import (run_strategy, _atr, _fractal_swings, find_fvgs,
                           find_order_blocks, find_liquidity_sweeps,
                           htf_bias, in_killzone, ote_zones, price_in_ote, Trade,
-                          build_levels, strong_confirmation, sr_chart_data)
+                          build_levels, strong_confirmation, sr_chart_data,
+                          detect_sr_levels, recent_sweep, inverse_fvg,
+                          trendline_break)
 from deriv_data import DERIV_SYMBOLS, fetch_deriv
 
 STATE_FILE = "scanner_state.json"
 LOG_FILE = "signals_log.jsonl"
 LOCK_FILE = "/tmp/ote_scanner.lock"
+
+
+# --------------------------------------------------------------------------- #
+# Instruments
+# --------------------------------------------------------------------------- #
+# Crypto is recognised by its Yahoo suffix and scanned 24/7 (no killzone gate).
+CRYPTO_SUFFIXES = ("-USD", "-USDT", "-BTC", "-ETH")
+
+
+def _is_crypto(symbol: str) -> bool:
+    return str(symbol).upper().endswith(CRYPTO_SUFFIXES)
+
+
+# Friendly names shown on charts and in the Telegram caption.
+SYMBOL_LABELS = {
+    "BTC-USD": "BTCUSD", "ETH-USD": "ETHUSD", "ETH-BTC": "ETHBTC",
+    "ETH-EUR": "ETHEUR", "ETH-GBP": "ETHGBP", "SOL-USD": "SOLUSD",
+    "XRP-USD": "XRPUSD", "BNB-USD": "BNBUSD", "ADA-USD": "ADAUSD",
+    "DOGE-USD": "DOGEUSD", "LTC-USD": "LTCUSD", "AVAX-USD": "AVAXUSD",
+    "DOT-USD": "DOTUSD", "LINK-USD": "LINKUSD", "TRX-USD": "TRXUSD",
+    "BCH-USD": "BCHUSD", "XLM-USD": "XLMUSD", "ATOM-USD": "ATOMUSD",
+    "GC=F": "XAUUSD",
+}
+
+
+def _label(symbol: str) -> str:
+    return SYMBOL_LABELS.get(symbol, symbol)
 
 
 def acquire_lock() -> bool:
@@ -58,14 +90,18 @@ def acquire_lock() -> bool:
                     os.remove(LOCK_FILE))
     return True
 
-# Default instruments: FX, crypto, and CBOE volatility indices.
-# NOTE: volatility indices (^VIX etc.) are NOT directly tradeable — they are
-# used here as market-context / risk filters, not as tradeable pairs.
-# (^RVX and ^SKEW return no data on Yahoo and are excluded.)
+# Default instruments: crypto, FX, gold and indices.
+# Crypto trades 24/7; FX/gold/indices are only scanned inside killzones.
 DEFAULT_SYMBOLS = [
-    "EURUSD=X", "GBPUSD=X", "BTC-USD",
-    # Volatility indices
-    "^VIX", "^VXN", "^VXD", "^VVIX", "^VIX3M", "^VXAPL", "^OVX", "^VXEEM", "^MOVE",
+    # Crypto (incl. the ETH pairs)
+    "BTC-USD", "ETH-USD", "ETH-BTC", "ETH-EUR", "ETH-GBP", "SOL-USD",
+    "XRP-USD", "BNB-USD", "ADA-USD", "DOGE-USD", "LTC-USD", "AVAX-USD",
+    "DOT-USD", "LINK-USD", "TRX-USD", "BCH-USD", "XLM-USD", "ATOM-USD",
+    # FX majors
+    "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X", "NZDUSD=X",
+    "USDCAD=X",
+    # Gold
+    "GC=F",
     # Equity / regional indices
     "^GSPC", "^NDX", "^DJI", "^RUT", "^GDAXI", "^FTSE", "^N225",
     "^HSI", "^AXJO", "^FCHI", "^STOXX50E", "^IBEX", "^KS11",
@@ -177,111 +213,156 @@ def fetch_sr_source(symbol: str, tf: str, df_ltf):
 
 def find_new_signal(df_ltf, df_htf, symbol, tf, rr, min_confluence, window=400,
                     strict=False):
+    """Reversal model: liquidity sweep -> inverse FVG -> break of trendline ->
+    target key levels.
+
+      1. Liquidity sweep: price takes a prior swing low (SSL, bullish setup) or
+         swing high (BSL, bearish setup) then closes back inside the range.
+      2. Inverse FVG: an FVG whose polarity has flipped (a bearish FVG reclaimed
+         as support for a long; a bullish FVG lost as resistance for a short),
+         then retested.
+      3. Break of trendline: the descending resistance line (long) / ascending
+         support line (short) is broken by a candle close.
+      4. Target: the next key support/resistance level.
+
+    Crypto is scanned 24/7; FX/gold/indices only inside killzones.
+    Returns a signal dict or None.
+    """
     # Bound the analysis window so intraday (1m-30m) scans stay fast.
     if len(df_ltf) > window:
         df_ltf = df_ltf.iloc[-window:]
     atr = _atr(df_ltf, 14)
     swing_highs, swing_lows = _fractal_swings(df_ltf, lookback=3)
     fvgs = find_fvgs(df_ltf)
-    obs = find_order_blocks(df_ltf, threshold=1.0)
     sweeps = find_liquidity_sweeps(df_ltf, swing_highs, swing_lows)
     bias = htf_bias(df_htf)
 
     i = len(df_ltf) - 1
     ts = df_ltf.index[i]
-    c = df_ltf["close"].values
-    if not in_killzone(ts):
-        return None
-    # Direction is decided by the last retest of a support/resistance level on
-    # the S/R map (built on >=15m candles, same data the chart draws):
-    # a retest of support -> BUY (long); a retest of resistance -> SELL (short).
-    # This intentionally overrides the higher-timeframe bias.
-    df_sr = df_htf if sr_source_tf(tf) != tf else df_ltf
-    _, _sr_levels, _sr_tol, retest = sr_chart_data(df_sr)
-    if retest:
-        direction = "long" if retest["kind"] == "support" else "short"
-        retest_kind = retest["kind"]
-    else:
-        # No level was retested in the window -> fall back to the HTF bias.
-        direction = {"bullish": "long", "bearish": "short"}.get(bias)
-        retest_kind = None
-        if not direction:
-            return None
+    price = float(df_ltf["close"].values[i])
 
-    if direction == "long":
-        rl = [s for s in swing_lows if s.index < i]
-        rh = [s for s in swing_highs if s.index < i]
-        if not rl or not rh:
-            return None
-        sw_low, sw_high = rl[-1], rh[-1]
-        if sw_low.index >= sw_high.index or sw_high.price <= sw_low.price:
-            return None
-        zones = ote_zones(sw_low.price, sw_high.price, "long")
-    else:
-        rh = [s for s in swing_highs if s.index < i]
-        rl = [s for s in swing_lows if s.index < i]
-        if not rh or not rl:
-            return None
-        sw_high, sw_low = rh[-1], rl[-1]
-        if sw_high.index >= sw_low.index or sw_high.price <= sw_low.price:
-            return None
-        # ote_zones expects (swing_low, swing_high); passing them the other way
-        # round returned the long zone and made sells trigger near the low.
-        zones = ote_zones(sw_low.price, sw_high.price, "short")
-
-    if not price_in_ote(c[i], zones, direction):
+    # Crypto trades around the clock; everything else only inside killzones.
+    if not _is_crypto(symbol) and not in_killzone(ts):
         return None
+
+    # The model itself picks the direction: a swept low + reclaimed FVG points
+    # up (long); a swept high + lost FVG points down (short). Try both and keep
+    # the one with the most model components present.
+    best = None
+    for direction in ("long", "short"):
+        sweep = recent_sweep(sweeps, i, direction)
+        ifvg = inverse_fvg(df_ltf, fvgs, i, direction)
+        tl = trendline_break(df_ltf, swing_highs, swing_lows, i, direction, atr=atr)
+
+        model = []
+        if sweep is not None:
+            model.append(f"Sweep({sweep.kind})")
+        if ifvg is not None:
+            model.append("Inverse FVG")
+        if tl is not None:
+            model.append("Trendline Break")
+        if len(model) < min_confluence:
+            continue
+
+        # Stop sits beyond the invalidation: the swept extreme / far edge of the
+        # inverse FVG zone.
+        if direction == "long":
+            lvls = [v for v in (sweep.price if sweep else None,
+                                ifvg["bottom"] if ifvg else None) if v is not None]
+            struct_low = min(lvls) if lvls else float(df_ltf["low"].iloc[-10:].min())
+            struct_high = float(df_ltf["high"].iloc[-10:].max())
+        else:
+            lvls = [v for v in (sweep.price if sweep else None,
+                                ifvg["top"] if ifvg else None) if v is not None]
+            struct_high = max(lvls) if lvls else float(df_ltf["high"].iloc[-10:].max())
+            struct_low = float(df_ltf["low"].iloc[-10:].min())
+
+        lvv = build_levels(direction, price, atr[i], struct_low, struct_high, rr)
+        if lvv is None:
+            continue
+        stop, tp1, tp2, risk = lvv
+
+        # Target the next key level: snap TP2 to the nearest S/R level in the
+        # trade direction when it sits beyond TP1 and is not absurdly far.
+        levels, _tol = detect_sr_levels(df_ltf, price)
+        key_level = None
+        cands = [l for l in levels
+                 if ((l["price"] > price) if direction == "long"
+                     else (l["price"] < price))]
+        if cands:
+            key_level = min(cands, key=lambda l: abs(l["price"] - price))["price"]
+            beyond = (key_level > tp1) if direction == "long" else (key_level < tp1)
+            if beyond and abs(key_level - price) <= max(6.0 * risk, 0.06 * price):
+                tp2 = key_level
+
+        cand, ict = strong_confirmation(df_ltf, i, direction, sweeps, atr)
+        if strict and not (cand and ict):
+            continue
+
+        score = len(model) + (1 if (cand and ict) else 0)
+        if best is None or score > best[0]:
+            best = (score, direction, sweep, ifvg, tl, stop, tp1, tp2, risk,
+                    key_level, cand, ict)
+
+    if best is None:
+        return None
+
+    (_score, direction, sweep, ifvg, tl, stop, tp1, tp2, risk, key_level,
+     cand, ict) = best
+    m = len(df_ltf)
 
     confluence = []
-    for f in fvgs:
-        if f.index < i and (f.bullish == (direction == "long")):
-            if price_in_ote((f.top + f.bottom) / 2, zones, direction):
-                confluence.append("FVG")
-                break
-    for ob in obs:
-        if ob.index < i and (ob.bullish == (direction == "long")):
-            if price_in_ote((ob.top + ob.bottom) / 2, zones, direction):
-                confluence.append("OB")
-                break
-    for s in sweeps:
-        if s.index < i:
-            if (direction == "long" and s.kind == "SSL") or \
-               (direction == "short" and s.kind == "BSL"):
-                confluence.append(f"Sweep({s.kind})")
-                break
-    if len(confluence) < min_confluence:
-        return None
-
-    # Strong confirmation: a candlestick pattern AND an ICT signal together.
-    cand, ict = strong_confirmation(df_ltf, i, direction, sweeps, atr)
-    if strict and not (cand and ict):
-        return None
+    if sweep is not None:
+        confluence.append(f"Sweep({sweep.kind})")
+    if ifvg is not None:
+        confluence.append("Inverse FVG")
+    if tl is not None:
+        confluence.append("Trendline Break")
     if cand and ict:
-        confluence = confluence + [f"Candle:{cand}", f"ICT:{ict}"]
+        confluence += [f"Candle:{cand}", f"ICT:{ict}"]
 
-    entry = float(c[i])
-    lv = build_levels(direction, entry, atr[i], sw_low.price, sw_high.price, rr)
-    if lv is None:
-        return None
-    stop, tp1, tp2, risk = lv
-    m = len(df_ltf)
+    # --- Human-readable, step-by-step read of the setup (Telegram analysis) ---
+    analysis = []
+    if sweep is not None:
+        ago = (m - 1) - sweep.index
+        side = "sell-side (SSL)" if sweep.kind == "SSL" else "buy-side (BSL)"
+        analysis.append(f"1) Liquidity sweep: {side} @ {sweep.price:.5g} taken "
+                        f"{ago} bar{'s' if ago != 1 else ''} ago")
+    if ifvg is not None:
+        gap = "bearish" if direction == "long" else "bullish"
+        analysis.append(f"2) Inverse FVG: {gap} FVG "
+                        f"{ifvg['bottom']:.5g}-{ifvg['top']:.5g} flipped & retested")
+    if tl is not None:
+        kind = ("descending resistance" if direction == "long"
+                else "ascending support")
+        bo = (m - 1) - tl["break_index"]
+        analysis.append(f"3) Break of trendline: {kind} line broken "
+                        f"{bo} bar{'s' if bo != 1 else ''} ago")
+    tgt = f"{key_level:.5g}" if key_level is not None else f"{tp2:.5g}"
+    analysis.append(f"4) Target: key level @ {tgt}")
+
     return {
-        "type": "ENTRY", "symbol": symbol, "timeframe": tf,
-        "direction": direction, "bar_time": str(ts),
-        "entry": round(entry, 5), "stop": round(stop, 5),
+        "type": "ENTRY", "symbol": symbol, "label": _label(symbol),
+        "timeframe": tf, "direction": direction, "bar_time": str(ts),
+        "entry": round(price, 5), "stop": round(stop, 5),
         "tp1": round(tp1, 5), "target": round(tp2, 5), "rr": rr,
         "htf_bias": bias,
-        # Swing high/low the OTE is drawn on, plus the OTE zone, for the chart.
-        "swing_high": round(sw_high.price, 5),
-        "swing_low": round(sw_low.price, 5),
-        "swing_high_offset": int((m - 1) - sw_high.index),
-        "swing_low_offset": int((m - 1) - sw_low.index),
-        "ote_top": round(max(zones[0], zones[2]), 5),
-        "ote_bottom": round(min(zones[0], zones[2]), 5),
+        "key_level": round(key_level, 5) if key_level is not None else None,
+        # Chart context: the sweep, the inverse FVG zone and the trendline.
+        "sweep_kind": sweep.kind if sweep else None,
+        "sweep_price": round(sweep.price, 5) if sweep else None,
+        "sweep_offset": int((m - 1) - sweep.index) if sweep else None,
+        "ifvg_top": round(ifvg["top"], 5) if ifvg else None,
+        "ifvg_bottom": round(ifvg["bottom"], 5) if ifvg else None,
+        "ifvg_offset": int((m - 1) - ifvg["index"]) if ifvg else None,
+        "ifvg_retest_offset": int((m - 1) - ifvg["retest_index"]) if ifvg else None,
+        "trendline": ({"slope": tl["slope"],
+                       "value_at_last": tl["slope"] * (m - 1) + tl["intercept"],
+                       "start_offset": int((m - 1) - tl["from_index"]),
+                       "break_offset": int((m - 1) - tl["break_index"])}
+                      if tl else None),
+        "analysis": analysis,
         "confluence": confluence,
-        # Which level was last retested before entry — this set the direction.
-        "retest_kind": retest_kind,
-        "retest_price": round(retest["price"], 5) if retest else None,
         "detected_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -337,21 +418,25 @@ def _exit_signal(pos, outcome, price):
 # --------------------------------------------------------------------------- #
 def _format(signal: dict) -> str:
     if signal["type"] == "ENTRY":
-        why = (f"\nRetest: {signal['retest_kind'].upper()} @ {signal['retest_price']}"
-               f" -> {'BUY' if signal['direction'] == 'long' else 'SELL'}"
-               if signal.get("retest_kind") else "")
-        return (f"OTE ENTRY [{signal.get('timeframe')}] {signal['symbol']} "
-                f"{signal['direction'].upper()}\n"
+        label = signal.get("label") or signal["symbol"]
+        side = "BUY" if signal["direction"] == "long" else "SELL"
+        head = (f"{label}  {signal.get('timeframe')}  {side}\n"
                 f"Entry {signal['entry']} | SL {signal['stop']}\n"
-                f"TP1 {signal.get('tp1')} (1R - take 50%) | TP2 {signal['target']}\n"
-                f"Confluence: {'+'.join(signal['confluence'])} | bias {signal['htf_bias']}"
-                f"{why}")
+                f"TP1 {signal.get('tp1')} (1R - take 50%) | TP2 {signal['target']}")
+        analysis = signal.get("analysis") or []
+        if analysis:
+            return head + "\n\nAnalysis (reversal model):\n" + "\n".join(analysis)
+        why = (f"\nConfluence: {' + '.join(signal.get('confluence', []))}"
+               if signal.get("confluence") else "")
+        return head + why
     if signal["type"] == "TP1":
-        return (f"OTE TP1 HIT [{signal.get('timeframe')}] {signal['symbol']} "
-                f"{signal['direction'].upper()}\n"
-                f"Entry {signal['entry']} | TP1 {signal['exit']} (banked 50%, SL -> breakeven) "
-                f"| running to TP2 {signal.get('target')}")
-    return (f"OTE EXIT [{signal.get('timeframe')}] {signal['symbol']} "
+        label = signal.get("label") or signal["symbol"]
+        return (f"{label}  {signal.get('timeframe')}  "
+                f"{signal['direction'].upper()} — TP1 HIT\n"
+                f"Entry {signal['entry']} | TP1 {signal['exit']} "
+                f"(banked 50%, SL -> breakeven)\nRunning to TP2 {signal.get('target')}")
+    label = signal.get("label") or signal["symbol"]
+    return (f"{label}  {signal.get('timeframe')}  "
             f"{signal['direction'].upper()} -> {signal['outcome'].upper()}\n"
             f"Entry {signal['entry']} | Exit {signal['exit']}")
 
@@ -869,50 +954,64 @@ def scan_once(symbols, timeframes, rr, min_confluence, webhook, tg_token, tg_cha
 
 
 def _sample_from_data(df, symbol, tf, df_sr=None):
-    """Build a realistic ENTRY sample from live data so the preview chart shows
-    the actual swing high/low the OTE is drawn on. Direction follows the S/R
-    source (>=15m candles) exactly like live signals."""
+    """Build a realistic reversal-model sample (liquidity sweep -> inverse FVG
+    -> trendline break -> key level) from live data, so the preview chart shows
+    exactly how live signals look."""
     atr = _atr(df, 14)
     sh, sl = _fractal_swings(df, lookback=3)
+    fvgs = find_fvgs(df)
+    sweeps = find_liquidity_sweeps(df, sh, sl)
     i = len(df) - 1
-    if len(sh) < 2 or len(sl) < 2:
+    price = float(df["close"].iloc[i])
+    if len(sh) < 2 and len(sl) < 2:
         return None
-    # Same rule as live signals: the last retest on the S/R map sets direction.
-    src = df_sr if df_sr is not None else df
-    _, _lvl, _tol, retest = sr_chart_data(src)
-    if retest:
-        direction = "long" if retest["kind"] == "support" else "short"
-    else:
-        direction = "short" if sh[-1].index > sl[-1].index else "long"
+    # Same idea as live signals: keep the direction with the most model parts.
+    best = None
+    for direction in ("long", "short"):
+        sweep = recent_sweep(sweeps, i, direction)
+        ifvg = inverse_fvg(df, fvgs, i, direction)
+        tl = trendline_break(df, sh, sl, i, direction, atr=atr)
+        parts = [p for p in (sweep, ifvg, tl) if p is not None]
+        if best is None or len(parts) > best[0]:
+            best = (len(parts), direction, sweep, ifvg, tl)
+    _n, direction, sweep, ifvg, tl = best
     if direction == "long":
-        sw_low, sw_high = sl[-1], sh[-1]
-        if sw_low.index >= sw_high.index or sw_high.price <= sw_low.price:
-            return None
+        lvls = [v for v in (sweep.price if sweep else None,
+                            ifvg["bottom"] if ifvg else None) if v is not None]
+        struct_low = min(lvls) if lvls else float(df["low"].iloc[-10:].min())
+        struct_high = float(df["high"].iloc[-10:].max())
     else:
-        sw_high, sw_low = sh[-1], sl[-1]
-        if sw_high.index >= sw_low.index or sw_high.price <= sw_low.price:
-            return None
-    entry = float(df["close"].iloc[i])
-    lv = build_levels(direction, entry, float(atr[i]), sw_low.price, sw_high.price, 2.0)
+        lvls = [v for v in (sweep.price if sweep else None,
+                            ifvg["top"] if ifvg else None) if v is not None]
+        struct_high = max(lvls) if lvls else float(df["high"].iloc[-10:].max())
+        struct_low = float(df["low"].iloc[-10:].min())
+    lv = build_levels(direction, price, float(atr[i]), struct_low, struct_high, 2.0)
     if lv is None:
         return None
     stop, tp1, tp2, _ = lv
-    zones = ote_zones(sw_low.price, sw_high.price, direction)
     m = len(df)
     return {
-        "type": "ENTRY", "symbol": symbol, "timeframe": tf,
-        "direction": direction, "bar_time": str(df.index[i]),
-        "entry": round(entry, 5), "stop": round(stop, 5),
+        "type": "ENTRY", "symbol": symbol, "label": _label(symbol),
+        "timeframe": tf, "direction": direction, "bar_time": str(df.index[i]),
+        "entry": round(price, 5), "stop": round(stop, 5),
         "tp1": round(tp1, 5), "target": round(tp2, 5), "rr": 2.0,
-        "htf_bias": "bearish" if direction == "short" else "bullish",
-        "swing_high": round(sw_high.price, 5), "swing_low": round(sw_low.price, 5),
-        "swing_high_offset": int((m - 1) - sw_high.index),
-        "swing_low_offset": int((m - 1) - sw_low.index),
-        "ote_top": round(max(zones[0], zones[2]), 5),
-        "ote_bottom": round(min(zones[0], zones[2]), 5),
-        "confluence": ["FVG", "OB"],
-        "retest_kind": retest["kind"] if retest else None,
-        "retest_price": round(retest["price"], 5) if retest else None,
+        "htf_bias": "bullish" if direction == "long" else "bearish",
+        "key_level": None,
+        "sweep_kind": sweep.kind if sweep else None,
+        "sweep_price": round(sweep.price, 5) if sweep else None,
+        "sweep_offset": int((m - 1) - sweep.index) if sweep else None,
+        "ifvg_top": round(ifvg["top"], 5) if ifvg else None,
+        "ifvg_bottom": round(ifvg["bottom"], 5) if ifvg else None,
+        "ifvg_offset": int((m - 1) - ifvg["index"]) if ifvg else None,
+        "ifvg_retest_offset": int((m - 1) - ifvg["retest_index"]) if ifvg else None,
+        "trendline": ({"slope": tl["slope"],
+                       "value_at_last": tl["slope"] * (m - 1) + tl["intercept"],
+                       "start_offset": int((m - 1) - tl["from_index"]),
+                       "break_offset": int((m - 1) - tl["break_index"])}
+                      if tl else None),
+        "analysis": ["Sample setup: liquidity sweep -> inverse FVG -> "
+                     "trendline break -> target key level"],
+        "confluence": ["Sweep", "Inverse FVG", "Trendline Break"],
         "detected_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -940,9 +1039,9 @@ def run_test(tg_token, tg_chat, webhook, broadcast=False, extra_chats=()):
     else:
         chats = [tg_chat] if tg_chat else []
     print("=== SIGNAL PREVIEW (exactly how each alert is formatted) ===\n")
-    candidates = [("BTC-USD", "15m"), ("GBPUSD=X", "30m"), ("EURUSD=X", "1h"),
-                  ("ETH-USD", "15m"), ("USDCHF=X", "1h"), ("NZDUSD=X", "15m"),
-                  ("^N225", "15m"), ("^FTSE", "15m")]
+    candidates = [("BTC-USD", "5m"), ("ETH-USD", "5m"), ("ETH-BTC", "5m"),
+                  ("SOL-USD", "5m"), ("GBPUSD=X", "15m"), ("EURUSD=X", "15m"),
+                  ("GC=F", "15m"), ("^N225", "15m")]
     picked = {}  # direction -> (df_ltf, df_sr, sig)
     for symbol, tf in candidates:
         if "long" in picked and "short" in picked:
@@ -1021,9 +1120,9 @@ def _dispatch_successor():
 def main():
     ap = argparse.ArgumentParser(description="Multi-TF OTE+SMC signal scanner")
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
-    ap.add_argument("--timeframes", default="15m,30m,1h")
+    ap.add_argument("--timeframes", default="5m")
     ap.add_argument("--rr", type=float, default=2.0)
-    ap.add_argument("--min-confluence", type=int, default=2)
+    ap.add_argument("--min-confluence", type=int, default=3)
     ap.add_argument("--strict", action="store_true",
                     help="require a candlestick pattern AND an ICT signal "
                          "(very selective; off by default)")

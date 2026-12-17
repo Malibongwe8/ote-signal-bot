@@ -364,6 +364,146 @@ def build_levels(direction: str, entry: float, atr: float, swing_low: float,
     return stop, tp1, tp2, risk
 
 
+# --------------------------------------------------------------------------- #
+# Reversal model: liquidity sweep -> inverse FVG -> break of trendline
+# --------------------------------------------------------------------------- #
+SWEEP_MAX_AGE = 25     # bars within which a liquidity sweep still counts
+TL_MAX_AGE = 15        # bars within which the trendline break still counts
+IFVG_MAX_AGE = 40      # bars within which the FVG flip is still valid
+
+
+def fit_trendline(swings: List[Swing], i: int):
+    """Fit a straight line through the last two swing points at/before bar i.
+    Returns (slope, intercept, x1, x2) for the line y = slope*x + intercept, or
+    None when fewer than two swings are available."""
+    pts = [s for s in swings if s.index <= i]
+    if len(pts) < 2:
+        return None
+    p1, p2 = pts[-2], pts[-1]
+    dx = p2.index - p1.index
+    if dx == 0:
+        return None
+    slope = (p2.price - p1.price) / dx
+    intercept = p1.price - slope * p1.index
+    return slope, intercept, p1.index, p2.index
+
+
+def _line_at(line, x: float) -> float:
+    """Value of a trendline (slope, intercept, ...) at bar x."""
+    return line[0] * x + line[1]
+
+
+def trendline_break(df: pd.DataFrame, swing_highs: List[Swing],
+                    swing_lows: List[Swing], i: int, direction: str,
+                    atr: Optional[np.ndarray] = None, buffer_atr: float = 0.15,
+                    max_age: int = TL_MAX_AGE):
+    """Break of the local trendline — the trigger of the reversal.
+
+    Long : the DESCENDING line through the last two swing HIGHS (falling
+           resistance) is broken when a candle closes above it.
+    Short: the ASCENDING line through the last two swing LOWS (rising support)
+           is broken when a candle closes below it.
+    Returns {"from_index","to_index","slope","intercept","break_index","value"}
+    or None."""
+    swings = swing_highs if direction == "long" else swing_lows
+    line = fit_trendline(swings, i)
+    if line is None:
+        return None
+    slope, intercept, x1, x2 = line
+    # The trend being reversed must run against the trade: resistance falling
+    # for a long, support rising for a short.
+    if direction == "long" and slope > 0:
+        return None
+    if direction == "short" and slope < 0:
+        return None
+    closes = df["close"].values
+    buf = (buffer_atr * atr[i]) if (atr is not None and atr[i] > 0) else 0.0
+    for j in range(max(x2 + 1, i - max_age), i + 1):
+        lv = _line_at(line, j)
+        if direction == "long" and closes[j] > lv + buf:
+            return {"from_index": x1, "to_index": x2, "slope": slope,
+                    "intercept": intercept, "break_index": j, "value": lv}
+        if direction == "short" and closes[j] < lv - buf:
+            return {"from_index": x1, "to_index": x2, "slope": slope,
+                    "intercept": intercept, "break_index": j, "value": lv}
+    return None
+
+
+def inverse_fvg(df: pd.DataFrame, fvgs: List[FVG], i: int, direction: str,
+                max_age: int = IFVG_MAX_AGE):
+    """Inverse Fair Value Gap (IFVG): an FVG whose polarity has flipped.
+
+    Long : a BEARISH FVG that price later closed back ABOVE (it is now support),
+           then retested — price traded back into the zone.
+    Short: a BULLISH FVG that price closed back BELOW (now resistance), retested.
+    Returns {"top","bottom","index","flip_index","retest_index"} or None."""
+    h = df["high"].values
+    l = df["low"].values
+    c = df["close"].values
+    want_bull = (direction == "short")     # short uses a flipped bullish FVG
+    for f in reversed(fvgs):
+        if f.bullish != want_bull or f.index >= i:
+            continue
+        top, bottom = max(f.top, f.bottom), min(f.top, f.bottom)
+        flip = None
+        for j in range(f.index + 1, i + 1):
+            if direction == "long" and c[j] > top:
+                flip = j
+                break
+            if direction == "short" and c[j] < bottom:
+                flip = j
+                break
+        if flip is None or (i - flip) > max_age:
+            continue
+        retest = None
+        for j in range(flip + 1, i + 1):
+            if l[j] <= top and h[j] >= bottom:
+                retest = j
+        if retest is None:
+            continue
+        return {"top": top, "bottom": bottom, "index": f.index,
+                "flip_index": flip, "retest_index": retest}
+    return None
+
+
+def recent_sweep(sweeps: List[LiquiditySweep], i: int, direction: str,
+                 max_age: int = SWEEP_MAX_AGE) -> Optional[LiquiditySweep]:
+    """Most recent liquidity sweep of the correct side within `max_age` bars.
+    A long needs an SSL sweep (sell-side liquidity taken at the lows); a short
+    needs a BSL sweep (buy-side liquidity taken at the highs)."""
+    want = "SSL" if direction == "long" else "BSL"
+    best = None
+    for s in sweeps:
+        if s.kind == want and s.index < i and (i - s.index) <= max_age:
+            if best is None or s.index > best.index:
+                best = s
+    return best
+
+
+def adx(df: pd.DataFrame, period: int = 14) -> np.ndarray:
+    """Average Directional Index (Wilder). Measures trend strength, not
+    direction: < ~20 = ranging/choppy, > ~25 = trending. Returns an array
+    aligned to df rows (zeros until `period` bars are available)."""
+    h = df["high"].values.astype(float)
+    l = df["low"].values.astype(float)
+    c = df["close"].values.astype(float)
+    n = len(c)
+    if n < period + 1:
+        return np.zeros(n)
+    prev_c = np.concatenate(([c[0]], c[:-1]))
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
+    up = h - np.concatenate(([h[0]], h[:-1]))
+    dn = np.concatenate(([l[0]], l[:-1])) - l
+    plus_dm = np.where((up > dn) & (up > 0), up, 0.0)
+    minus_dm = np.where((dn > up) & (dn > 0), dn, 0.0)
+    atr = pd.Series(tr).rolling(period).mean().values
+    with np.errstate(divide="ignore", invalid="ignore"):
+        plus_di = 100 * pd.Series(plus_dm).rolling(period).mean().values / atr
+        minus_di = 100 * pd.Series(minus_dm).rolling(period).mean().values / atr
+        dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di)
+    return np.nan_to_num(pd.Series(dx).rolling(period).mean().values, nan=0.0)
+
+
 def in_killzone(dt) -> bool:
     """
     Killzones in New York time:
